@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>샤딩과 Consistent Hashing | Record, Then Build</title>
+    <meta name="description" content="Intro DB 한 대로 버티는 방법은 생각보다 많다. 인덱스를 고치고, 오래된 데이터를 옮기고, 읽기는 replica로 보내고, 자주 읽는 건 캐시에 올린다. 그래도 언젠가 한계가 온다. 쓰기는 replica로 나눌 수 없고, 데이" />
+    <meta property="og:title" content="샤딩과 Consistent Hashing | Record, Then Build" />
+    <meta property="og:description" content="Intro DB 한 대로 버티는 방법은 생각보다 많다. 인덱스를 고치고, 오래된 데이터를 옮기고, 읽기는 replica로 보내고, 자주 읽는 건 캐시에 올린다. 그래도 언젠가 한계가 온다. 쓰기는 replica로 나눌 수 없고, 데이" />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://junseokhub.github.io/blog/post/%EC%83%A4%EB%94%A9%EA%B3%BC-Consistent-Hashing/" />
+    <link rel="canonical" href="https://junseokhub.github.io/blog/post/%EC%83%A4%EB%94%A9%EA%B3%BC-Consistent-Hashing/" />
+    <style>
+      /* 프리렌더된 정적 콘텐츠는 크롤러용 — 사용자에겐 숨겨 FOUC 방지 */
+      #root > .prerender-content { display: none; }
+    </style>
+    <script>
+      // GitHub Pages SPA 라우팅 복원
+      (function() {
+        var p = window.location.search.match(/p=([^&]*)/);
+        if (p) {
+          window.history.replaceState(null, null,
+            decodeURIComponent(p[1]) +
+            (window.location.search.match(/q=([^&]*)/) ? '?' + decodeURIComponent(window.location.search.match(/q=([^&]*)/)[1]) : '') +
+            window.location.hash
+          );
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-BwA5iupu.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BWZwmn4b.css">
+  </head>
+  <body>
+    <div id="root"><div class="prerender-content"><article><h1>샤딩과 Consistent Hashing</h1><p>Architecture · 2026-11-29</p><h1>Intro</h1>
+<p>DB 한 대로 버티는 방법은 생각보다 많다. 인덱스를 고치고, 오래된 데이터를 옮기고, 읽기는 replica로 보내고, 자주 읽는 건 캐시에 올린다. 그래도 언젠가 한계가 온다. 쓰기는 replica로 나눌 수 없고, 데이터가 한 서버의 디스크와 메모리를 넘어서면 서버를 더 키우는 것도 끝이 있다. 이때 데이터를 여러 DB 서버에 나눠 담는 게 샤딩이다.</p>
+<p>샤딩은 데이터를 나누는 것 자체보다, 나눈 뒤가 어렵다. 어떤 데이터가 어느 서버에 있는지 매번 계산해야 하고, 서버를 하나 늘릴 때 데이터가 얼마나 움직이는지가 운영 난이도를 정한다. 서버 수로 나눈 나머지를 쓰는 가장 단순한 방법은 서버가 늘면 데이터 대부분이 자리를 옮겨야 한다. Consistent Hashing은 이 이동을 새 서버가 가져갈 몫만큼으로 줄이는 방법이다.</p>
+<p>이번엔 데이터를 나누는 방식들을 정리하고, 쿠버네티스 위에 MySQL 샤드 네 개를 띄워서 나머지 방식과 Consistent Hashing으로 샤드를 3개에서 4개로 늘릴 때 실제로 얼마나 많은 행이 움직이는지 실험해본다. 각 실험은 가설, 절차, 관찰, 결과 순서로 정리했고, 결과 표의 관찰 칸은 직접 돌려서 채우도록 비워뒀다.</p>
+<hr/>
+<h1>샤딩 전에 할 수 있는 것들</h1>
+<p>샤딩은 되돌리기 어렵고, 애플리케이션 구조를 바꾼다. 그래서 보통 아래를 먼저 해보고, 그래도 안 될 때 샤딩을 한다.</p>
+<table><thead><tr><th>문제</th><th>샤딩 전에 해볼 것</th></tr></thead><tbody><tr><td>특정 쿼리가 느리다</td><td>인덱스, 쿼리 수정</td></tr><tr><td>데이터가 계속 쌓인다</td><td>오래된 데이터 아카이빙, 파티셔닝</td></tr><tr><td>읽기가 많다</td><td>replica로 읽기 분산, 캐시</td></tr><tr><td>한 DB에 여러 서비스의 테이블이 섞여 있다</td><td>서비스별로 DB를 나누기 (수직 분할)</td></tr><tr><td>쓰기 자체가 한 서버의 한계를 넘는다</td><td>여기서부터 샤딩</td></tr></tbody></table>
+<p>수직 분할은 테이블 단위로 DB를 나누는 거고, 샤딩은 같은 테이블의 행을 여러 DB에 나누는 거다(수평 분할). 한 서버 안에서 테이블을 나누는 파티셔닝과 달리, 샤딩은 서버 자체가 나뉜다.</p>
+<hr/>
+<h1>샤드 키 고르기</h1>
+<p>샤딩에서 가장 중요한 결정은 무엇을 기준으로 나누느냐, 즉 샤드 키다. 나중에 바꾸기가 거의 불가능하다.</p>
+<ul>
+<li>값의 종류가 충분히 많아야 한다. 국가 코드처럼 종류가 몇십 개뿐인 값으로 나누면, 샤드를 그 이상 늘릴 수 없고 큰 국가 하나가 샤드 하나를 다 차지한다.</li>
+<li>고르게 퍼져야 한다. 값마다 데이터 양이나 요청 수가 크게 다르면 일부 샤드만 바빠진다. 팔로워가 수천만인 계정 하나가 샤드 하나를 뜨겁게 만드는 식이다.</li>
+<li>대부분의 쿼리에 들어 있어야 한다. 샤드 키가 조건에 있으면 샤드 하나에만 묻고, 없으면 모든 샤드에 물어야 한다. 샤드 키 없는 조회 실험에서 이 차이를 본다.</li>
+<li>바뀌지 않아야 한다. 샤드 키가 바뀌면 그 행은 다른 샤드로 옮겨야 한다.</li>
+</ul>
+<p>사용자 중심의 서비스라면 사용자 ID가 흔한 선택이다. 사용자 한 명의 데이터가 한 샤드에 모여서, 사용자 단위의 조회와 트랜잭션이 샤드 하나 안에서 끝난다.</p>
+<hr/>
+<h1>데이터를 나누는 방법</h1>
+<h2>범위</h2>
+<p>샤드 키의 범위로 나눈다. 사용자 ID 1<del>100만은 샤드 0, 100만</del>200만은 샤드 1 하는 식이다. 범위 조회가 샤드 하나에서 끝나고, 범위를 둘로 쪼개서 샤드를 늘리기도 쉽다. 대신 키가 계속 커지는 값이면 새 데이터가 전부 마지막 샤드로 몰린다. 시간이나 AUTO_INCREMENT로 범위를 나누면 마지막 샤드만 바쁘고 나머지는 논다.</p>
+<h2>해시 나머지</h2>
+<p><code>hash(key) % N</code>으로 샤드를 정한다. 해시가 값을 고르게 섞어주니 분포가 좋고, 계산도 간단하다. 문제는 N이 바뀔 때다. 샤드가 3개에서 4개가 되면 <code>% 3</code>과 <code>% 4</code>의 결과가 같은 키는 4개 중 1개 정도뿐이라, 데이터의 약 75%가 다른 샤드로 옮겨야 한다. 옮기는 동안 그 데이터는 어디에 있는지가 불분명해진다.</p>
+<h2>Consistent Hashing</h2>
+<p>해시 값의 공간을 원(링)으로 생각한다. 샤드도 해시해서 링 위의 한 점에 놓고, 키는 자기 해시 위치에서 시계 방향으로 가다가 처음 만나는 샤드에 속한다.</p>
+<pre><code class="language-text">                 shard-A
+               ●
+          ○ key1       ○ key2
+        /                \
+  shard-C ●               ● shard-B
+        \                /
+          ○ key4       ○ key3
+               ●
+             shard-D (새로 추가)
+</code></pre>
+<p>새 샤드를 추가하면, 링 위에서 그 샤드 바로 앞의 구간에 있던 키만 새 샤드로 옮긴다. 나머지 키는 그대로다. 샤드가 N개에서 N+1개가 되면 이상적으로는 전체의 1/(N+1)만 움직이고, 그 키들은 전부 새 샤드로만 간다. 기존 샤드끼리 데이터를 주고받는 일이 없다.</p>
+<p>샤드를 링 위에 한 점씩만 놓으면, 점 사이의 간격이 운에 따라 크게 달라져서 어떤 샤드는 링의 절반을 맡고 어떤 샤드는 조금만 맡는다. 그래서 샤드 하나를 링 위의 여러 점(가상 노드)으로 흩어 놓는다. 가상 노드가 많을수록 각 샤드가 맡는 구간이 평균에 가까워진다. Amazon의 Dynamo가 이 방식을 쓴 것으로 잘 알려져 있다.</p>
+<h2>고정 슬롯</h2>
+<p>키를 샤드 수와 상관없는 고정된 개수의 슬롯으로 먼저 나누고, 슬롯을 샤드에 배정하는 방식이다. Redis Cluster가 이 방식으로, 모든 키를 <code>CRC16(key) % 16384</code>로 16,384개의 슬롯에 넣고 슬롯을 노드에 나눠준다. 노드를 추가하면 일부 슬롯을 새 노드로 옮긴다.</p>
+<p>키에서 슬롯으로 가는 계산은 영원히 바뀌지 않고, 바뀌는 건 슬롯에서 샤드로 가는 배정표뿐이다. 그래서 어떤 슬롯을 언제 어디로 옮길지를 운영자가 직접 정할 수 있고, 옮기는 단위가 슬롯 하나라서 작업을 쪼개기 쉽다. 처음부터 샤드 수보다 훨씬 많은 논리 샤드를 만들어두고 물리 서버에 나눠 담는 방식도 같은 생각이다. 실무에서 직접 샤딩을 설계한다면 이 방식이 가장 다루기 편하다고 본다. 대가는 배정표를 저장하고 모든 라우터에 같은 버전을 배포해야 한다는 점이다.</p>
+<h2>디렉터리</h2>
+<p>키마다 어느 샤드에 있는지를 별도의 조회 테이블에 적어둔다. 가장 유연해서 특정 고객만 전용 샤드로 옮기는 것도 된다. 대신 모든 요청이 조회 테이블을 한 번 더 거치고, 그 테이블이 장애 지점이자 병목이 된다. 보통 캐시를 같이 둔다.</p>
+<table><thead><tr><th>방식</th><th>분포</th><th>샤드 추가 시 이동</th><th>범위 조회</th><th>운영</th></tr></thead><tbody><tr><td>범위</td><td>키에 따라 쏠림</td><td>범위를 쪼개서 일부만</td><td>좋음</td><td>범위 경계 관리</td></tr><tr><td>해시 나머지</td><td>고름</td><td>대부분 이동</td><td>모든 샤드</td><td>단순</td></tr><tr><td>Consistent Hashing</td><td>가상 노드가 많으면 고름</td><td>1/(N+1), 새 샤드로만</td><td>모든 샤드</td><td>링 구성을 모든 라우터가 공유</td></tr><tr><td>고정 슬롯</td><td>고름</td><td>옮길 슬롯만</td><td>모든 샤드</td><td>슬롯 배정표 관리</td></tr><tr><td>디렉터리</td><td>마음대로</td><td>마음대로</td><td>마음대로</td><td>조회 테이블이 병목/장애 지점</td></tr></tbody></table>
+<hr/>
+<h1>실험 환경</h1>
+<p>MySQL 8.4 네 개를 쿠버네티스 StatefulSet으로 띄워서 샤드로 쓴다. 각자 독립된 서버이고 서로 복제하지 않는다. 처음엔 shard-0~2 세 개만 쓰고, shard-3은 샤드를 추가하는 실험에서 쓴다. 실험 프로그램은 의존성 없는 Java 21 파일 하나(<code>ShardLab.java</code>)이고, Redis Cluster의 해시 슬롯을 보기 위해 클러스터 모드로 띄운 Redis 노드도 하나 둔다.</p>
+<p>각 샤드에는 같은 구조의 테이블을 만든다. 샤드 키는 <code>user_key</code>이고, 샤드 키가 아닌 조건으로 찾는 실험을 위해 <code>email</code>에 인덱스를 둔다.</p>
+<pre><code class="language-sql">CREATE TABLE users (
+  user_key VARCHAR(32) PRIMARY KEY,
+  email    VARCHAR(64) NOT NULL,
+  name     VARCHAR(32) NOT NULL,
+  KEY idx_email (email)
+);
+</code></pre>
+<p>라우터는 두 가지다. 해시 함수는 MD5의 앞 8바이트를 쓴다. 보안이 아니라 고르게 섞는 용도라 충분하고, JDK에 기본으로 들어 있어서 골랐다.</p>
+<pre><code class="language-java">static long hash(String key) {
+    byte[] d = MessageDigest.getInstance(&quot;MD5&quot;).digest(key.getBytes(StandardCharsets.UTF_8));
+    long h = 0;
+    for (int i = 0; i &lt; 8; i++) h = (h &lt;&lt; 8) | (d[i] &amp; 0xFF);
+    return h;
+}
+
+/** hash(key) mod N */
+record ModRouter(int shards) implements Router {
+    public int shardFor(String key) {
+        return (int) Math.floorMod(hash(key), (long) shards);
+    }
+}
+
+/** 해시 링 + 가상 노드 */
+static final class RingRouter implements Router {
+    private final TreeMap&lt;Long, Integer&gt; ring = new TreeMap&lt;&gt;();
+
+    RingRouter(int shards, int vnodes) {
+        for (int s = 0; s &lt; shards; s++) {
+            for (int v = 0; v &lt; vnodes; v++) {
+                ring.put(hash(&quot;shard-&quot; + s + &quot;#&quot; + v), s);
+            }
+        }
+    }
+
+    public int shardFor(String key) {
+        Map.Entry&lt;Long, Integer&gt; e = ring.ceilingEntry(hash(key));   // 시계 방향으로 처음 만나는 노드
+        return (e != null ? e : ring.firstEntry()).getValue();     // 끝을 넘으면 처음으로 돌아간다
+    }
+}
+</code></pre>
+<p>프로그램의 명령은 네 가지다. <code>sim</code>은 DB 없이 라우터만으로 분포와 이동량을 계산하고, <code>load</code>는 사용자 <code>user:0</code>부터 차례로 라우터가 고른 샤드에 넣는다. <code>rebalance</code>는 샤드를 늘릴 때 모든 샤드를 훑어서 새 라우팅에서 주인이 바뀌는 행을 모으고, 새 주인에게 복사한 뒤 원래 샤드에서 지운다. <code>fanout</code>은 샤드 키로 찾는 조회와 이메일로 모든 샤드에 묻는 조회의 평균 시간을 잰다.</p>
+<hr/>
+<h1>분포와 이동량</h1>
+<p>데이터베이스 없이 라우터만으로 계산해본다. 키 100만 개를 샤드 4개에 나눴을 때 가장 많이 받은 샤드가 평균의 몇 배인지(1에 가까울수록 고르다)와, 샤드를 3개에서 4개로 늘릴 때 다른 샤드로 옮겨야 하는 키의 비율을 본다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>해시 나머지는 분포가 거의 완벽하지만, 샤드를 늘리면 75%가 움직인다. 해시 링은 가상 노드가 1개면 분포가 크게 쏠리고, 가상 노드가 많아질수록 고르게 된다. 이동량은 이상적인 값인 25% 근처다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>키 100만 개로 가상 노드 수별 분포와 3 → 4개 이동량을 계산한다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java ShardLab.java sim
+</code></pre>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>mod 분포 (최대/평균)</td><td>1.00</td><td></td></tr><tr><td>ring, 가상 노드 1개</td><td>1.8 정도</td><td></td></tr><tr><td>ring, 가상 노드 10개</td><td>1.1 정도</td><td></td></tr><tr><td>ring, 가상 노드 100개</td><td>1.1~1.3</td><td></td></tr><tr><td>ring, 가상 노드 200개</td><td>1.06 정도</td><td></td></tr><tr><td>ring, 가상 노드 1000개</td><td>1.00에 가까움</td><td></td></tr><tr><td>3 → 4개, mod 이동량</td><td>75%</td><td></td></tr><tr><td>3 → 4개, ring 이동량</td><td>25% 근처</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>MD5와 키 이름이 고정이라 이 결과는 누가 돌려도 같다. 가상 노드 100개가 10개보다 오히려 쏠리는 것처럼, 가상 노드 수가 적은 구간에서는 점이 어디에 찍히느냐는 운이 크게 작용한다. 수백 개 이상이면 안정적이다. 가상 노드가 많아질수록 링이 커져서 메모리와 조회 비용이 조금 늘지만, 샤드 수십 개 수준에서는 무시할 만하다.</li>
+</ul>
+</li>
+</ul>
+<h1>실제 샤드에서 3개를 4개로 늘리기</h1>
+<p>이번엔 실제 MySQL 샤드 세 개에 사용자 30만 명을 나눠 넣고, shard-3을 추가하면서 주인이 바뀌는 행을 옮긴다. 프로그램은 모든 샤드를 훑어서 새 라우팅에서 주인이 바뀌는 행을 모으고, 새 주인에게 복사한 뒤, 원래 샤드에서 지운다. 출력의 <code>shard-0 -&gt; [a, b, c, d]</code>는 shard-0에서 각 샤드로 옮긴 행 수다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>해시 나머지로 나눴다면 22만 건 넘게 움직이고, 모든 샤드가 서로 데이터를 주고받는다. 해시 링이면 8만 건 정도만 움직이고, 전부 새 샤드인 shard-3으로만 간다. 옮기는 시간도 움직이는 양에 비례한다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>같은 30만 명을 해시 나머지와 해시 링(가상 노드 200개)으로 각각 넣고, 샤드를 3개에서 4개로 늘린다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java -cp mysql-connector-j.jar ShardLab.java load 3 300000 mod
+java -cp mysql-connector-j.jar ShardLab.java rebalance 3 4 mod
+
+java -cp mysql-connector-j.jar ShardLab.java load 3 300000 ring
+java -cp mysql-connector-j.jar ShardLab.java rebalance 3 4 ring
+</code></pre>
+<ul>
+<li>재배치 후 각 샤드에서 실제 건수를 확인한다.</li>
+</ul>
+<pre><code class="language-sql">SELECT COUNT(*) FROM users;
+</code></pre>
+<table><thead><tr><th>항목</th><th>mod (예상)</th><th>ring (예상)</th><th>관찰</th></tr></thead><tbody><tr><td>처음 세 샤드의 건수</td><td>각 10만 건 정도</td><td>9만~10.5만 건</td><td></td></tr><tr><td>옮긴 행 수</td><td>22.5만 건 정도 (75%)</td><td>8만 건 정도 (26%대)</td><td></td></tr><tr><td>행이 오간 방향</td><td>모든 샤드끼리</td><td>기존 샤드 → shard-3만</td><td></td></tr><tr><td>재배치 시간</td><td>ring의 3배 가까이</td><td>기준</td><td></td></tr><tr><td>재배치 후 네 샤드의 건수</td><td>각 7.5만 건 정도</td><td>7만~8만 건</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>해시 링은 이동량이 적을 뿐 아니라 방향이 단순하다. 기존 샤드는 데이터를 내주기만 하고 받지 않는다. 운영 중에 재배치한다면, 기존 샤드는 새 샤드로 복제만 걸어주면 되고 기존 샤드끼리는 건드릴 필요가 없다. 해시 나머지는 모든 샤드가 동시에 데이터를 보내고 받아서, 재배치 중에 어떤 키가 어디에 있는지 추적하는 것 자체가 큰 일이 된다.</li>
+</ul>
+</li>
+</ul>
+<p>반대로 분포는 해시 나머지가 더 고르다. 해시 링은 가상 노드 200개로도 가장 큰 샤드와 작은 샤드가 10% 넘게 차이 날 수 있다. 이 차이가 신경 쓰이면 가상 노드를 늘리거나, 샤드마다 가상 노드 수를 다르게 줘서 맡는 몫을 조정한다. 서버 사양이 다른 샤드를 섞어 쓸 때도 같은 방법을 쓴다.</p>
+<h1>샤드 키가 아닌 조건으로 찾기</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>샤드 키(<code>user_key</code>)로 찾으면 샤드 하나에만 묻는다. 이메일로 찾으면 어느 샤드에 있는지 모르니 네 샤드 모두에 물어야 한다. 순서대로 물으면 샤드 수만큼 느려지고, 동시에 물으면 가장 느린 샤드만큼 걸린다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>샤드 키와 이메일로 각각 200번씩 찾는다. 이메일 조회는 네 샤드에 차례로 묻는 경우와 동시에 묻는 경우를 나눈다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java -cp mysql-connector-j.jar ShardLab.java fanout 4
+</code></pre>
+<table><thead><tr><th>조회</th><th>예상</th><th>관찰 (평균)</th></tr></thead><tbody><tr><td>샤드 키로</td><td>왕복 1번</td><td></td></tr><tr><td>이메일로, 네 샤드에 차례로</td><td>왕복 4번</td><td></td></tr><tr><td>이메일로, 네 샤드에 동시에</td><td>가장 느린 샤드의 왕복 1번</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>동시에 묻는 쪽이 빠르긴 하지만, 요청 하나가 샤드 수만큼의 쿼리를 만든다는 건 그대로다. 샤드가 늘수록 이런 조회의 총비용도 같이 늘어서, 샤드를 늘려도 이 조회는 전혀 가벼워지지 않는다. 그리고 응답 시간이 가장 느린 샤드에 묶여서, 샤드 하나가 잠깐 느려지면 이 조회 전체가 느려진다.</li>
+</ul>
+</li>
+</ul>
+<p>자주 쓰는 다른 조건이 있다면, 그 조건을 키로 한 별도의 조회용 테이블을 만들어서 그 키로 샤딩한다. 이메일로 사용자를 찾는 일이 많다면 <code>email → user_key</code> 테이블을 이메일 기준으로 샤딩해두고, 먼저 거기서 <code>user_key</code>를 찾은 다음 사용자 샤드로 간다. 이메일의 유일성도 이 테이블에서 지킨다. 각 샤드는 자기 안에서만 유일성을 검사할 수 있어서, 샤드를 넘는 유니크 제약은 이렇게 따로 만들어야 한다. 대신 두 테이블을 쓰는 일이 서로 다른 샤드에 걸쳐서, 둘이 어긋나지 않게 맞추는 일이 생긴다.</p>
+<h1>Redis Cluster의 해시 슬롯과 해시 태그</h1>
+<p>고정 슬롯 방식이 실제로 어떻게 생겼는지 Redis Cluster로 확인해본다. <code>CLUSTER KEYSLOT</code>은 키가 들어갈 슬롯 번호를 계산만 해주는 명령이라, 클러스터 모드로 띄운 노드 하나면 충분하다.</p>
+<p>Redis Cluster에서 여러 키를 한 번에 다루는 명령(MGET, 트랜잭션, Lua 스크립트)은 모든 키가 같은 슬롯에 있어야 한다. 이를 위해 키의 <code>{}</code> 안의 부분만 해시하는 해시 태그가 있다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>같은 사용자의 키라도 이름 전체를 해시하면 서로 다른 슬롯에 흩어진다. <code>{user:1}</code>처럼 해시 태그를 쓰면 같은 슬롯에 모인다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>클러스터 모드 Redis에서 각 키의 슬롯을 계산한다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">redis-cli CLUSTER KEYSLOT user:1:profile
+redis-cli CLUSTER KEYSLOT user:1:settings
+redis-cli CLUSTER KEYSLOT &quot;{user:1}:profile&quot;
+redis-cli CLUSTER KEYSLOT &quot;{user:1}:settings&quot;
+redis-cli CLUSTER KEYSLOT &quot;{user:2}:profile&quot;
+</code></pre>
+<table><thead><tr><th>키</th><th>예상</th><th>관찰 (슬롯)</th></tr></thead><tbody><tr><td><code>user:1:profile</code>, <code>user:1:settings</code></td><td>서로 다른 슬롯</td><td></td></tr><tr><td><code>{user:1}:profile</code>, <code>{user:1}:settings</code></td><td>같은 슬롯</td><td></td></tr><tr><td><code>{user:2}:profile</code></td><td>다른 슬롯</td><td></td></tr></tbody></table>
+<p>해시 태그는 샤딩된 DB에서 사용자 한 명의 데이터를 같은 샤드에 모으는 것과 같은 생각이다. 같이 다뤄야 하는 데이터를 같은 키로 묶어두면, 그 작업은 샤드 하나 안에서 끝난다. 대신 해시 태그를 너무 넓게 잡으면(예를 들어 모든 키에 같은 태그) 데이터가 한 슬롯에 몰린다.</p>
+<hr/>
+<h1>운영 중에 재배치하기</h1>
+<p>샤드 증설 실험은 서비스를 멈추고 옮기는 방식이었다. 운영에서는 옮기는 동안에도 읽기와 쓰기가 계속 들어온다. 보통 이런 순서로 진행한다.</p>
+<ol>
+<li>새 샤드를 준비한다. 옮겨갈 범위(가상 노드 구간이나 슬롯)의 데이터를 새 샤드로 복사하기 시작한다. 처음 한 번은 덤프로 크게 복사하고, 그 이후의 변경은 binlog를 읽어서 따라가게 한다. 해당 범위만 걸러서 복제할 수 있어야 하는데, 이 부분이 직접 만들기 가장 어렵다.</li>
+<li>따라잡았는지 확인한다. 새 샤드가 원래 샤드의 변경을 거의 실시간으로 따라오는 상태가 되면, 두 쪽의 행 수와 체크섬을 비교한다.</li>
+<li>라우팅을 바꾼다. 그 범위에 대한 쓰기를 잠깐 멈추고, 마지막 변경까지 반영된 것을 확인한 뒤, 모든 라우터의 설정을 새 버전으로 바꾼다. 쓰기를 멈추는 시간은 초 단위로 짧게 만든다.</li>
+<li>원래 샤드에서 지운다. 한동안 지켜보고 문제가 없으면 원래 샤드에서 그 범위를 지운다. 바로 지우지 않으면 문제가 생겼을 때 라우팅만 되돌려서 빠르게 원복할 수 있다.</li>
+</ol>
+<p>3번에서 모든 라우터가 같은 순간에 같은 설정을 보게 만드는 게 핵심이다. 라우터 하나라도 예전 설정으로 원래 샤드에 쓰면, 그 쓰기는 새 샤드에 없는 채로 남는다. 그래서 라우팅 설정에 버전을 붙여서 한 곳에서 관리하고, 쓰기를 받는 쪽에서 자기가 그 범위의 주인인지를 한 번 더 확인하게 만들기도 한다.</p>
+<h1>샤딩하면 포기하는 것</h1>
+<ul>
+<li>샤드를 넘는 트랜잭션
+<ul>
+<li>각 샤드는 자기 트랜잭션만 책임진다. 여러 샤드에 걸친 작업은 Saga처럼 단계별로 나누고 실패하면 보상하는 방식으로 풀어야 한다. 그래서 샤드 키는 트랜잭션이 샤드 하나 안에서 끝나도록 고른다.</li>
+</ul>
+</li>
+<li>샤드를 넘는 JOIN
+<ul>
+<li>애플리케이션에서 따로 읽어서 합치거나, 필요한 데이터를 미리 복제해둔다.</li>
+</ul>
+</li>
+<li>전역 유일성과 ID
+<ul>
+<li>AUTO_INCREMENT는 샤드마다 1부터 센다. 애플리케이션에서 만드는 시간순 ID(UUIDv7, Snowflake 등)를 쓴다. 더 자세한 비교는 [분산 ID 설계] 글에서 다룬다.</li>
+</ul>
+</li>
+<li>전체 정렬과 페이지네이션
+<ul>
+<li>최신순 목록을 만들려면 모든 샤드에서 상위 N개씩 가져와서 합쳐야 한다. 깊은 페이지일수록 샤드마다 가져오는 양이 늘어난다.</li>
+</ul>
+</li>
+<li>집계
+<ul>
+<li>전체 개수나 합계는 모든 샤드에 물어서 더한다. 자주 필요하면 따로 모아두는 분석용 저장소를 만든다.</li>
+</ul>
+</li>
+</ul>
+<h1>직접 만들까, 도구를 쓸까</h1>
+<p>이 글의 실험처럼 애플리케이션이 직접 샤드를 고르는 방식은 원리가 단순하고 추가 인프라가 없다. 대신 위의 재배치 절차, 라우팅 설정 배포, 샤드를 넘는 조회를 전부 직접 만들어야 한다. 무료로 쓸 수 있는 도구로는 이런 것들이 있다.</p>
+<ul>
+<li>Vitess
+<ul>
+<li>YouTube에서 시작해 CNCF를 졸업한 MySQL 샤딩 시스템이다. 애플리케이션은 일반 MySQL처럼 접속하고, Vitess가 쿼리를 샤드로 보내고 결과를 합친다. 샤드 분할과 재배치(Resharding) 절차를 도구로 제공하고, 쿠버네티스 operator도 있다. 운영할 구성 요소가 많고, 지원하지 않는 SQL이 일부 있다.</li>
+</ul>
+</li>
+<li>Apache ShardingSphere
+<ul>
+<li>애플리케이션에 붙는 JDBC 드라이버 형태나 별도 프록시 형태로 샤딩을 해준다. JDBC 형태는 추가 서버가 없지만 Java 애플리케이션에 묶이고, 재배치는 별도로 다뤄야 한다.</li>
+</ul>
+</li>
+</ul>
+<p>처음부터 서비스가 샤딩을 전제로 커질 게 분명하다면, 재배치를 직접 만드는 비용을 생각해서 Vitess를 먼저 검토하는 게 맞다고 본다. 샤드 수가 적고 거의 바뀌지 않는다면, 고정 슬롯을 애플리케이션 라우팅으로 직접 구현하는 것도 충분히 현실적이다.</p>
+<hr/>
+<h1>정리</h1>
+<table><thead><tr><th>방식</th><th>언제</th></tr></thead><tbody><tr><td>범위</td><td>범위 조회가 중요하고, 키가 한쪽으로 몰리지 않을 때</td></tr><tr><td>해시 나머지</td><td>샤드 수가 사실상 바뀌지 않을 때</td></tr><tr><td>Consistent Hashing</td><td>노드가 자주 들고 나는 캐시 클러스터, 이동량을 최소로 해야 할 때</td></tr><tr><td>고정 슬롯</td><td>직접 설계하는 DB 샤딩의 기본값. 옮길 단위를 운영자가 고른다</td></tr><tr><td>디렉터리</td><td>특정 키만 따로 옮겨야 하는 등 예외가 많을 때</td></tr></tbody></table>
+<ul>
+<li>샤딩은 쓰기와 데이터 양이 한 서버를 넘었을 때의 마지막 수단이다.</li>
+<li>샤드 키는 종류가 많고, 고르게 퍼지고, 대부분의 쿼리에 들어 있고, 바뀌지 않는 값으로 고른다.</li>
+<li>해시 나머지는 샤드를 하나 늘리면 데이터 대부분이 움직인다.</li>
+<li>Consistent Hashing은 새 샤드가 가져갈 몫만 움직이고, 그 데이터는 새 샤드로만 간다.</li>
+<li>가상 노드가 적으면 분포가 운에 좌우된다. 수백 개 이상을 둔다.</li>
+<li>샤드 키가 없는 조회는 모든 샤드에 묻는다. 자주 쓰는 조건은 별도의 조회 테이블로 만든다.</li>
+<li>샤딩하면 샤드를 넘는 트랜잭션, JOIN, 유니크 제약, 정렬을 따로 만들어야 한다.</li>
+</ul>
+<p>샤드 증설 실험에서 해시 나머지가 22만 건을 사방으로 옮기는 동안 해시 링은 8만 건을 한 방향으로만 옮겼다. 숫자보다 인상적이었던 건 방향이었다. 기존 샤드끼리 아무것도 주고받지 않는다는 건, 재배치 중에 신경 쓸 곳이 새 샤드 하나뿐이라는 뜻이다. 샤딩 방식을 고를 때 분포가 얼마나 고른지보다, 나중에 샤드를 늘릴 때 무엇을 얼마나 옮겨야 하는지를 먼저 따져봐야 하는 것 같다.</p>
+<hr/>
+<h1>참고</h1>
+<ul>
+<li><a href="https://dl.acm.org/doi/10.1145/258533.258660">Karger et al., Consistent Hashing and Random Trees (STOC 1997)</a></li>
+<li><a href="https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf">DeCandia et al., Dynamo: Amazon&#x27;s Highly Available Key-value Store (SOSP 2007)</a></li>
+<li><a href="https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/">Redis, Cluster specification</a></li>
+<li><a href="https://vitess.io/docs/">Vitess Documentation</a></li>
+<li><a href="https://shardingsphere.apache.org/">Apache ShardingSphere</a></li>
+</ul></article></div></div>
+  </body>
+</html>
