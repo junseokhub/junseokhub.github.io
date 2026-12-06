@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>캐시 전략과 캐시 스탬피드 | Record, Then Build</title>
+    <meta name="description" content="Intro 캐시를 붙이면 처음엔 모든 게 좋아 보인다. DB 조회가 줄고 응답이 빨라진다. 문제는 캐시가 비는 순간이다. 초당 수천 번 읽히는 키 하나가 만료되면, 그 순간 들어온 요청이 전부 캐시 미스를 보고 동시에 DB로 간다. " />
+    <meta property="og:title" content="캐시 전략과 캐시 스탬피드 | Record, Then Build" />
+    <meta property="og:description" content="Intro 캐시를 붙이면 처음엔 모든 게 좋아 보인다. DB 조회가 줄고 응답이 빨라진다. 문제는 캐시가 비는 순간이다. 초당 수천 번 읽히는 키 하나가 만료되면, 그 순간 들어온 요청이 전부 캐시 미스를 보고 동시에 DB로 간다. " />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://junseokhub.github.io/blog/post/%EC%BA%90%EC%8B%9C-%EC%A0%84%EB%9E%B5%EA%B3%BC-%EC%BA%90%EC%8B%9C-%EC%8A%A4%ED%83%AC%ED%94%BC%EB%93%9C/" />
+    <link rel="canonical" href="https://junseokhub.github.io/blog/post/%EC%BA%90%EC%8B%9C-%EC%A0%84%EB%9E%B5%EA%B3%BC-%EC%BA%90%EC%8B%9C-%EC%8A%A4%ED%83%AC%ED%94%BC%EB%93%9C/" />
+    <style>
+      /* 프리렌더된 정적 콘텐츠는 크롤러용 — 사용자에겐 숨겨 FOUC 방지 */
+      #root > .prerender-content { display: none; }
+    </style>
+    <script>
+      // GitHub Pages SPA 라우팅 복원
+      (function() {
+        var p = window.location.search.match(/p=([^&]*)/);
+        if (p) {
+          window.history.replaceState(null, null,
+            decodeURIComponent(p[1]) +
+            (window.location.search.match(/q=([^&]*)/) ? '?' + decodeURIComponent(window.location.search.match(/q=([^&]*)/)[1]) : '') +
+            window.location.hash
+          );
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-D8gJj1Xg.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BWZwmn4b.css">
+  </head>
+  <body>
+    <div id="root"><div class="prerender-content"><article><h1>캐시 전략과 캐시 스탬피드</h1><p>Architecture · 2026-12-06</p><h1>Intro</h1>
+<p>캐시를 붙이면 처음엔 모든 게 좋아 보인다. DB 조회가 줄고 응답이 빨라진다. 문제는 캐시가 비는 순간이다. 초당 수천 번 읽히는 키 하나가 만료되면, 그 순간 들어온 요청이 전부 캐시 미스를 보고 동시에 DB로 간다. 평소엔 1초에 한 번도 안 가던 쿼리가 한꺼번에 수백 개 몰리고, DB가 느려지면 캐시를 다시 채우는 쿼리도 같이 느려져서 몰리는 시간이 더 길어진다. 이걸 캐시 스탬피드(cache stampede)라고 부른다.</p>
+<p>캐시가 만드는 문제는 이것 말고도 몇 가지 더 있다. 같은 시각에 채운 키들이 같은 시각에 한꺼번에 만료되고, 없는 키를 계속 조회하는 요청은 캐시를 지나 DB로 바로 가고, 데이터를 바꾸면서 캐시를 지웠는데도 조금 뒤 옛날 값이 다시 캐시에 들어가 있다. 캐시를 쓰는 건 쉬운데, 캐시가 비거나 틀린 순간을 다루는 건 따로 설계해야 하는 것 같다.</p>
+<p>이번엔 쿠버네티스 위에 MySQL과 Redis를 띄워서 캐시 스탬피드를 직접 일으키고, 락, stale-while-revalidate, 확률적 조기 갱신(XFetch)으로 각각 얼마나 막는지 비교한다. 이어서 동시 만료, 없는 키 조회, 쓰기와 캐시 채우기가 엇갈리는 경쟁 상태를 차례로 실험한다. 마지막으로 Spring에서 이걸 어떻게 적용하는지 정리한다. 각 실험은 가설, 절차, 관찰, 결과 순서로 정리했고, 결과 표의 관찰 칸은 직접 돌려서 채우도록 비워뒀다.</p>
+<p>---회</p>
+<h1>캐시를 읽고 쓰는 방식</h1>
+<p>캐시를 어디에 두고 누가 채우느냐에 따라 몇 가지 패턴으로 나뉜다.</p>
+<table><thead><tr><th>패턴</th><th>읽기</th><th>쓰기</th><th>장점</th><th>대가</th></tr></thead><tbody><tr><td>Cache-aside</td><td>애플리케이션이 캐시를 보고, 없으면 DB에서 읽어 채운다</td><td>DB에 쓰고 캐시를 지운다</td><td>단순하고, 캐시가 죽어도 DB로 동작한다</td><td>미스마다 DB에 간다. 스탬피드와 경쟁 상태를 애플리케이션이 다뤄야 한다</td></tr><tr><td>Read-through</td><td>애플리케이션은 캐시에만 묻고, 없으면 캐시 레이어가 직접 DB에서 읽어 채운다</td><td>(보통 write-through와 같이)</td><td>애플리케이션 코드가 단순하다</td><td>캐시 레이어가 DB를 알아야 한다</td></tr><tr><td>Write-through</td><td>Cache-aside와 같다</td><td>캐시와 DB에 같이 쓴다</td><td>쓴 직후 캐시가 최신이다</td><td>쓰기가 느려지고, 둘 중 하나만 성공할 수 있다</td></tr><tr><td>Write-behind</td><td>Cache-aside와 같다</td><td>캐시에만 쓰고 나중에 모아서 DB에 반영한다</td><td>쓰기가 아주 빠르다</td><td>캐시가 죽으면 반영 전 데이터를 잃는다</td></tr></tbody></table>
+<p>서비스에서 가장 흔한 건 Cache-aside다. Redis 같은 별도 캐시 서버를 애플리케이션이 직접 다루는 구조라면 거의 이 방식이고, 이 글도 Cache-aside를 기준으로 한다. 쓰기 때 캐시를 갱신하지 않고 지우는 이유는, 갱신하면 동시에 쓰는 두 요청이 DB와 캐시에 서로 다른 순서로 반영돼서 어긋나기 쉽기 때문이다. 지우면 다음 읽기가 DB에서 다시 채운다. 다만 지우는 방식에도 경쟁 상태가 하나 남는데, 그건 옛값 재적재 실험에서 본다.</p>
+<hr/>
+<h1>캐시가 비는 순간의 문제들</h1>
+<table><thead><tr><th>문제</th><th>상황</th><th>대책</th></tr></thead><tbody><tr><td>스탬피드</td><td>많이 읽히는 키 하나가 만료되는 순간 요청이 동시에 DB로</td><td>락, stale-while-revalidate, 조기 갱신</td></tr><tr><td>동시 만료</td><td>같은 시각에 채운 많은 키가 같은 시각에 만료</td><td>TTL에 무작위 지터</td></tr><tr><td>없는 키 조회</td><td>DB에도 없는 키는 캐시에 남지 않아 매번 DB로</td><td>없다는 결과도 짧게 캐시 (negative caching), 블룸 필터</td></tr><tr><td>오래된 값 재등장</td><td>쓰기 직후 지운 캐시에, 그 전에 읽어둔 옛 값이 다시 들어감</td><td>지연 재삭제, 버전 비교</td></tr></tbody></table>
+<hr/>
+<h1>실험 환경</h1>
+<p>MySQL 8.4와 Redis 7.4를 쿠버네티스에 띄우고, 실험 프로그램을 돌릴 Java 21 파드를 하나 띄운다. 무거운 DB 조회는 <code>SELECT SLEEP(0.2)</code>로 흉내낸다. 200ms가 걸리지만 DB의 CPU는 거의 쓰지 않아서, DB가 버티는 한 동시에 몇 개가 몰렸는지를 정확하게 셀 수 있다. MySQL의 <code>max_connections</code>는 300으로 올렸다. 스탬피드가 났을 때 DB 쪽에서 접속 거부가 먼저 나서 몰림이 가려지지 않게 하기 위해서다. 실험 프로그램은 DB 커넥션을 최대 50개까지만 쓴다.</p>
+<p>실험 프로그램은 의존성 없는 Java 파일 하나(<code>CacheLab.java</code>)다. Redis의 텍스트 프로토콜(RESP)을 직접 주고받는 작은 클라이언트를 넣어서 <code>GET</code>, <code>SET ... NX PX</code>, <code>DEL</code>, <code>EVAL</code>만 쓴다. DB 호출이 몇 번 일어났고 동시에 최대 몇 개가 돌았는지를 프로그램이 직접 센다.</p>
+<pre><code class="language-sql">CREATE TABLE items (id BIGINT PRIMARY KEY, name VARCHAR(50) NOT NULL, version INT NOT NULL);
+INSERT INTO items VALUES (1, &#x27;hot-item&#x27;, 1), (2, &#x27;race-item&#x27;, 1);
+
+-- 무거운 조회 흉내: dbMs 동안 걸리고 현재 값을 돌려준다
+SELECT SLEEP(:dbMs / 1000), (SELECT CONCAT(name, &#x27;@v&#x27;, version) FROM items WHERE id = :id);
+</code></pre>
+<table><thead><tr><th>명령</th><th>하는 일</th></tr></thead><tbody><tr><td><code>setup</code></td><td>테이블을 만든다</td></tr><tr><td><code>stampede &lt;mode&gt; &lt;clients&gt; &lt;seconds&gt; &lt;ttlMs&gt; &lt;dbMs&gt;</code></td><td>한 키에 요청을 몰아서 만료 순간의 DB 호출을 센다</td></tr><tr><td><code>avalanche &lt;off|on&gt; &lt;seconds&gt;</code></td><td>많은 키가 같은 TTL로 만료될 때 (on = TTL에 지터)</td></tr><tr><td><code>penetration &lt;off|on&gt; &lt;requests&gt;</code></td><td>없는 키 조회가 DB로 가는지 (on = negative caching)</td></tr><tr><td><code>race &lt;none|double-delete|version&gt;</code></td><td>쓰기와 캐시 채우기가 엇갈릴 때</td></tr></tbody></table>
+<p>클라이언트는 가상 스레드가 아니라 플랫폼 스레드로 띄웠다. 처음에 가상 스레드로 짰더니 스탬피드가 거의 일어나지 않았는데, 원인은 캐시 전략이 아니라 Java 21의 가상 스레드 고정(pinning)이었다. 직접 만든 Redis 클라이언트가 <code>synchronized</code> 메서드 안에서 소켓을 읽고, JDBC 드라이버 안에도 그런 구간이 있다. 이런 곳에서 블로킹하면 가상 스레드가 캐리어 스레드에 고정되는데, 캐리어 스레드는 기본적으로 CPU 코어 수만큼이라 동시에 DB에 갈 수 있는 요청 수가 코어 수로 묶여 있었다. 측정 도구가 측정 대상을 바꿔버린 셈이라, 클라이언트를 플랫폼 스레드로 바꿨다.</p>
+<hr/>
+<h1>캐시 스탬피드</h1>
+<p>클라이언트 200개가 10ms 간격으로 같은 키를 20초 동안 읽는다. TTL은 2초, DB 조회는 200ms가 걸린다. 20초 동안 키가 10번 만료되니, 이상적으로는 DB 호출이 10번 정도여야 한다. 실험 시작 전에 키를 미리 한 번 채워둬서, 처음 비어 있을 때의 몰림은 빼고 만료될 때의 몰림만 센다.</p>
+<p>비교하는 방식은 다섯 가지다.</p>
+<ul>
+<li>naive
+<ul>
+<li>가장 흔한 cache-aside. 없으면 DB에서 읽어 채운다.</li>
+</ul>
+</li>
+<li>lock
+<ul>
+<li>없으면 <code>SET NX</code>로 락을 잡은 하나만 DB에 가고, 나머지는 20ms씩 기다리며 캐시를 다시 본다.</li>
+</ul>
+</li>
+<li>swr (stale-while-revalidate)
+<ul>
+<li>값에 논리적 만료 시각을 같이 저장하고, Redis의 실제 TTL은 그 세 배로 둔다. 논리적으로 만료됐으면 지금 가진 값을 바로 돌려주고, 락을 잡은 하나만 백그라운드에서 갱신한다.</li>
+</ul>
+</li>
+<li>xfetch
+<ul>
+<li>만료가 가까워질수록 높은 확률로 요청 하나가 미리 다시 계산한다.</li>
+</ul>
+</li>
+<li>xfetch-lock
+<ul>
+<li>xfetch로 뽑혔더라도, 이미 누가 계산 중이면 지금 값을 쓴다.</li>
+</ul>
+</li>
+</ul>
+<p>lock의 핵심은 락을 잡은 뒤 캐시를 한 번 더 보는 것과, 내가 잡은 락만 푸는 것이다.</p>
+<pre><code class="language-java">String v = redis.get(key);
+if (v != null) return v;
+if (&quot;OK&quot;.equals(redis.set(key + &quot;:lock&quot;, token, &quot;NX&quot;, &quot;PX&quot;, dbMs * 5))) {
+    try {
+        String again = redis.get(key);              // 락을 잡는 사이 누가 채웠을 수 있다
+        if (again != null) return again;
+        String loaded = loadFromDb(id);
+        redis.set(key, loaded, &quot;PX&quot;, ttlMs);
+        return loaded;
+    } finally {
+        redis.eval(UNLOCK, key + &quot;:lock&quot;, token);   // GET == token일 때만 DEL
+    }
+}
+Thread.sleep(20);                                   // 못 잡았으면 잠깐 기다렸다 캐시를 다시 본다
+</code></pre>
+<p>swr은 값 앞에 논리적 만료 시각을 붙여 저장한다(<code>softExpiry|value</code>). 논리적으로 만료됐으면 락을 잡은 하나만 백그라운드 갱신을 시작하고, 모두 지금 가진 값을 바로 돌려준다. 키가 정말로 없을 때(처음, 또는 실제 TTL까지 갱신이 안 됐을 때)만 lock처럼 기다린다.</p>
+<p>XFetch는 2015년 VLDB에 실린 논문(Vattani 외)의 방법이다. 값을 계산하는 데 걸린 시간을 <code>delta</code>라고 할 때, 요청마다 <code>지금 - delta × beta × ln(난수)</code>가 만료 시각을 넘으면 미리 다시 계산한다. <code>ln(난수)</code>는 음수라서, 이 식은 지금보다 조금 뒤의 시각이 된다. 만료가 멀면 거의 넘지 않고, 만료에 가까울수록, 그리고 계산이 오래 걸리는 값일수록 넘을 확률이 커진다. 락 없이 확률만으로 한 번에 한 요청 정도만 미리 계산하게 만드는 게 목표다.</p>
+<pre><code class="language-java">// 저장 형태: expiry|delta|value
+double early = -delta * beta * Math.log(ThreadLocalRandom.current().nextDouble());
+if (System.currentTimeMillis() + early &lt; expiry) return current;   // 아직 갱신 안 함
+// 뽑혔다: 다시 계산해서 expiry|delta|value로 저장 (xfetch-lock은 SET NX를 잡은 하나만)
+</code></pre>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>naive는 만료될 때마다 DB 호출이 수십~백 개 넘게 몰리고, DB 커넥션 50개가 꽉 차서 응답 시간이 수백 ms까지 늘어난다. lock과 swr은 만료당 한 번만 DB에 간다. lock은 기다리는 요청이 있어서 그 순간의 응답이 DB 조회 시간만큼 늘고, swr은 기다리는 요청 없이 오래된 값을 돌려준다. xfetch는 naive보다는 훨씬 적지만, 요청이 아주 많으면 같은 순간에 여러 요청이 뽑혀서 만료당 한 번보다 많아진다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>다섯 방식을 같은 조건(클라이언트 200, 20초, TTL 2000ms, DB 200ms)으로 돌린다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">for m in naive lock swr xfetch xfetch-lock; do
+  java -cp mysql-connector-j.jar CacheLab.java stampede $m 200 20 2000 200
+done
+</code></pre>
+<table><thead><tr><th>방식</th><th>예상 DB 호출 (TTL 한 번당)</th><th>예상 최대 동시 DB 호출</th><th>예상 최대 응답 시간</th><th>관찰 (DB 호출 / 동시 / p99 / max / stale)</th></tr></thead><tbody><tr><td>naive</td><td>100 이상</td><td>200 근처</td><td>수백 ms 이상</td><td></td></tr><tr><td>lock</td><td>1</td><td>1</td><td>200ms 남짓</td><td></td></tr><tr><td>swr</td><td>1</td><td>1</td><td>200ms보다 짧음, stale 응답 있음</td><td></td></tr><tr><td>xfetch</td><td>수 회~십수 회</td><td>수 개</td><td>200ms 남짓</td><td></td></tr><tr><td>xfetch-lock</td><td>1~수 회</td><td>1</td><td>200ms 남짓</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>naive의 최대 응답 시간이 DB 조회 시간(200ms)보다 훨씬 긴 이유는 DB 커넥션이다. 200개 요청이 커넥션 50개 앞에 줄을 서서, 마지막 요청은 200ms짜리 조회를 네 번 기다린다. 실제 서비스에서는 이 줄이 커넥션 풀 타임아웃이나 DB 부하로 이어진다.</li>
+</ul>
+</li>
+</ul>
+<p>xfetch가 만료당 한 번이 아닌 건 이 실험의 요청 속도 때문이다. 클라이언트 200개가 10ms 간격이면 초당 2만 번 가까이 읽는데, 이렇게 읽는 횟수가 많으면 확률이 작아도 같은 순간에 뽑히는 요청이 여러 개 생기고, 첫 번째 요청이 다시 계산하는 200ms 동안에도 계속 새로 뽑힌다. 그리고 만료 훨씬 전부터 뽑히기 시작해서 TTL보다 자주 갱신한다. <code>beta</code>를 1보다 작게 하면 늦게 뽑히지만, 요청이 많은 키에서 확률만으로 한 번을 보장하기는 어렵다. 그래서 xfetch-lock처럼 뽑힌 요청들 중에서도 락을 잡은 하나만 계산하게 하는 게 현실적이다.</p>
+<p>방식을 고를 때 기준은 이렇다고 본다.</p>
+<ul>
+<li>오래된 값을 잠깐 보여줘도 되는 데이터 (상품 목록, 랭킹, 설정)
+<ul>
+<li>swr이 가장 낫다. 만료 순간에도 아무도 기다리지 않는다. 대신 실제 TTL을 논리적 TTL보다 길게 둬서 메모리를 더 쓰고, 갱신이 실패해도 한동안 오래된 값이 나간다.</li>
+</ul>
+</li>
+<li>오래된 값을 보여주면 안 되는 데이터
+<ul>
+<li>lock. 만료 순간에 잠깐 기다리는 요청이 생긴다. 락을 잡은 요청이 죽어도 락 TTL이 지나면 다음 요청이 이어받는다.</li>
+</ul>
+</li>
+<li>락을 쓸 수 없는 환경 (락을 걸 공유 저장소가 없는 로컬 캐시 등)
+<ul>
+<li>xfetch.</li>
+</ul>
+</li>
+</ul>
+<h1>많은 키가 한꺼번에 만료될 때</h1>
+<p>배포 직후나 캐시를 비운 직후에는 많은 키가 비슷한 시각에 채워진다. TTL이 모두 같으면 그 키들은 정확히 같은 시각에 다시 만료된다. 키 1,000개를 한 번에 채우고, 클라이언트 100개가 무작위 키를 12초 동안 읽는다. TTL은 3초, DB 조회는 20ms다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>지터가 없으면 3초마다 DB 호출이 짧은 순간에 몰리는 봉우리가 생긴다. TTL에 0~1.5초의 무작위 지터를 더하면 같은 양의 DB 호출이 시간에 고르게 퍼져서, 순간 최대치가 크게 낮아진다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>지터 없이 한 번, 지터를 켜고 한 번 돌린다. <code>per 200ms</code>는 200ms 구간마다 DB 호출 수를 순서대로 찍은 것이다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java -cp mysql-connector-j.jar CacheLab.java avalanche off 12
+java -cp mysql-connector-j.jar CacheLab.java avalanche on 12
+</code></pre>
+<table><thead><tr><th>항목</th><th>지터 없음 (예상)</th><th>지터 있음 (예상)</th><th>관찰</th></tr></thead><tbody><tr><td>전체 DB 호출</td><td>비슷</td><td>비슷</td><td></td></tr><tr><td>200ms당 최대 DB 호출</td><td>400 근처</td><td>그 절반 이하</td><td></td></tr><tr><td>최대 동시 DB 호출</td><td>100 근처</td><td>수십</td><td></td></tr><tr><td>시간에 따른 모양</td><td>3초마다 뾰족한 봉우리</td><td>넓고 낮은 언덕</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>지터는 DB에 가는 총량을 줄이지 않는다. 같은 양을 시간에 펴서 순간 최대치를 낮출 뿐이다. 그래도 DB가 감당해야 하는 건 총량보다 순간 최대치라서 효과가 크다. 처음 몇 주기 동안은 봉우리가 남아 있다가 점점 퍼지는 것도 볼 수 있다. 처음 채울 때부터 지터를 줬기 때문에 첫 만료부터 퍼지지만, 실제 서비스에서는 캐시를 처음 채우는 순간이 배포 직후처럼 몰리는 시점이라 그 직후에 이 차이가 가장 크게 난다.</li>
+</ul>
+</li>
+</ul>
+<h1>없는 키를 계속 조회할 때</h1>
+<p>DB에 없는 ID로 조회하면, 조회 결과가 없으니 캐시에도 아무것도 남지 않는다. 다음 요청도 캐시 미스를 보고 다시 DB에 간다. 크롤러나 잘못된 클라이언트, 혹은 의도적인 공격이 없는 ID를 계속 조회하면 캐시가 아무 역할을 못 한다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>없는 ID 100개를 5,000번 번갈아 조회하면, negative caching이 없을 때는 5,000번 모두 DB에 간다. 없다는 결과도 5초 동안 캐시하면 DB 호출이 ID 개수 정도로 줄어든다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>DB에서 못 찾으면 <code>&quot;NULL&quot;</code>을 5초 TTL로 저장하는 쪽(on)과 아무것도 저장하지 않는 쪽(off)을 비교한다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java -cp mysql-connector-j.jar CacheLab.java penetration off 5000
+java -cp mysql-connector-j.jar CacheLab.java penetration on 5000
+</code></pre>
+<table><thead><tr><th>항목</th><th>negative caching 없음 (예상)</th><th>있음 (예상)</th><th>관찰</th></tr></thead><tbody><tr><td>DB 호출</td><td>5,000</td><td>100 근처</td><td></td></tr></tbody></table>
+<p>없다는 결과의 TTL은 짧게 둔다. 그 사이에 실제로 데이터가 생기면, TTL 동안은 없다고 답하기 때문이다. 생성 직후 바로 조회되는 데이터라면 생성할 때 그 키의 negative cache를 지워준다. 조회할 수 있는 ID의 범위가 크고 대부분이 존재하지 않는 경우라면, 존재하는 ID를 블룸 필터에 넣어두고 필터에 없으면 캐시와 DB를 둘 다 건너뛰는 방법도 있다. 블룸 필터는 없다는 판단은 항상 맞고, 있다는 판단은 가끔 틀린다.</p>
+<h1>지웠는데 옛날 값이 다시 들어오는 경우</h1>
+<p>Cache-aside에서 쓰기는 DB에 쓰고 캐시를 지운다. 그런데 이 순서로 엇갈리면 지운 뒤에 옛날 값이 다시 들어간다.</p>
+<pre><code class="language-text">읽는 쪽:  캐시 미스 → DB에서 v1 읽음 ─────────(GC 정지, 네트워크 지연)──────────→ 캐시에 v1 저장
+쓰는 쪽:                          DB를 v2로 바꾸고 커밋 → 캐시 삭제
+결과:     DB는 v2, 캐시는 v1 (TTL이 지날 때까지)
+</code></pre>
+<p>읽는 쪽이 DB를 읽은 시점과 캐시에 쓰는 시점 사이에 쓰기가 끼어든 경우다. 드물지만, 쓰기가 많은 키에서는 꽤 자주 일어나고, 일어나면 TTL 동안 틀린 값이 나간다. 실험 프로그램은 두 스레드의 순서를 강제로 맞춰서 이 상황을 매번 재현한다.</p>
+<p>비교하는 해결책은 두 가지다.</p>
+<ul>
+<li>지연 재삭제
+<ul>
+<li>쓰는 쪽이 캐시를 지우고, 조금 뒤(여기서는 500ms)에 한 번 더 지운다. 그 사이에 늦게 들어온 옛 값까지 지운다.</li>
+</ul>
+</li>
+<li>버전 비교
+<ul>
+<li>값과 함께 버전을 저장한다(<code>version|value</code>). 쓰는 쪽은 캐시를 지우는 대신 새 버전의 삭제 표시(tombstone, 값이 빈 문자열)를 짧게 남기고, 캐시에 쓸 때는 Lua 스크립트로 캐시에 있는 버전보다 새 버전일 때만 쓴다. 읽는 쪽이 늦게 v1을 쓰려고 해도, 캐시에는 이미 v2의 삭제 표시가 있어서 거부된다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-lua">-- KEYS[1]=키, ARGV[1]=버전, ARGV[2]=값, ARGV[3]=TTL(ms)
+-- 캐시에 더 새 버전이 있으면 거부. 같은 버전이라도 삭제 표시는 실제 값으로 덮어쓸 수 있다
+local cur = redis.call(&#x27;GET&#x27;, KEYS[1])
+if cur then
+  local curVersion, curValue = string.match(cur, &#x27;^(%d+)|(.*)<div id="root"></div>#x27;)
+  curVersion = tonumber(curVersion)
+  local newVersion = tonumber(ARGV[1])
+  if curVersion and (curVersion &gt; newVersion or (curVersion == newVersion and curValue ~= &#x27;&#x27;)) then
+    return 0
+  end
+end
+redis.call(&#x27;SET&#x27;, KEYS[1], ARGV[1] .. &#x27;|&#x27; .. ARGV[2], &#x27;PX&#x27;, ARGV[3])
+return 1
+</code></pre>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>아무것도 하지 않으면 캐시에 v1이 남는다. 지연 재삭제는 500ms 뒤에 캐시가 비어서 다음 읽기가 v2를 가져간다. 버전 비교는 v1 쓰기가 거부되고, 다음 읽기가 v2를 채운다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>세 방식을 차례로 돌리고 마지막 캐시와 DB 값을 비교한다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">for m in none double-delete version; do
+  java -cp mysql-connector-j.jar CacheLab.java race $m
+done
+</code></pre>
+<table><thead><tr><th>방식</th><th>예상 마지막 상태</th><th>관찰</th></tr></thead><tbody><tr><td>none</td><td>cache=1|race-item (STALE), db=2|race-item-updated</td><td></td></tr><tr><td>double-delete</td><td>cache=null (다음 읽기가 v2를 채움)</td><td></td></tr><tr><td>version</td><td>v1 쓰기 rejected, 다음 읽기에서 v2 stored</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>지연 재삭제는 단순하지만 시간에 기댄다. 읽는 쪽이 500ms보다 오래 멈추면 여전히 옛 값이 남고, 재삭제 전 500ms 동안은 옛 값이 나간다. 버전 비교는 시간에 기대지 않는다. 대신 데이터에 버전이 있어야 한다. JPA의 <code>@Version</code> 컬럼처럼 쓸 때마다 올라가는 값이 이미 있다면 그대로 쓸 수 있다. 삭제 표시를 쓰는 이유는, 그냥 지우면 비교할 대상이 없어서 늦게 온 v1이 그대로 들어가기 때문이다. Facebook이 memcache 운영 경험을 정리한 논문에서 lease라는 이름으로 소개한 방법도 같은 문제를 다룬다. 캐시 미스 때 발급한 토큰이 그 사이 삭제로 무효가 되면, 그 토큰으로 하는 쓰기를 거부한다.</li>
+</ul>
+</li>
+</ul>
+<p>트랜잭션 안에서 캐시를 지우는 것도 같은 문제를 만든다. 커밋 전에 캐시를 지우면, 커밋 전의 짧은 순간에 다른 요청이 DB의 옛 값을 읽어 캐시에 넣는다. 캐시 삭제는 반드시 커밋 이후에 한다. Spring이라면 <code>TransactionSynchronization</code>의 <code>afterCommit</code>이나 <code>@TransactionalEventListener(phase = AFTER_COMMIT)</code>에서 지운다.</p>
+<hr/>
+<h1>Spring에서 적용하기</h1>
+<h2><code>@Cacheable(sync = true)</code>는 무엇을 막아주나</h2>
+<p>Spring의 캐시 추상화에는 <code>@Cacheable(sync = true)</code>가 있다. 같은 키가 동시에 미스 나면 하나만 계산하게 하는 옵션이다. Spring 문서는 이게 캐시 구현이 지원해야 하는 선택 기능이라고 적고 있다. 그래서 어떤 캐시 구현을 쓰느냐에 따라 막아주는 범위가 다르다.</p>
+<ul>
+<li>Caffeine
+<ul>
+<li>키 단위로 하나만 계산한다. 다만 애플리케이션 인스턴스 안에서만이다. 파드가 10개면 만료 순간 최대 10개가 DB에 간다.</li>
+</ul>
+</li>
+<li>Redis (Spring Data Redis)
+<ul>
+<li>버전에 따라 다르다. Spring Data Redis 소스를 보면 3.3.x까지는 <code>RedisCache</code> 안에서 JVM 안의 락 하나(캐시 이름 단위)를 잡았다. 3.4부터는 이 락이 없어지고 <code>RedisCacheWriter</code>에 맡기는데, 기본으로 쓰는 <code>nonLockingRedisCacheWriter</code>는 아무것도 잠그지 않는다. Spring Boot 3.4 이상에서 기본 설정이면 <code>sync = true</code>를 붙여도 스탬피드를 막지 못한다는 뜻이다. <code>lockingRedisCacheWriter</code>로 바꾸면 Redis에 락을 걸지만, 키 단위가 아니라 캐시 이름 단위라서 그 캐시의 모든 키가 한 줄로 선다.</li>
+</ul>
+</li>
+</ul>
+<p>그래서 Redis 캐시에서 스탬피드를 막아야 하는 키라면, 스탬피드 실험의 방식을 직접 구현하는 게 확실하다.</p>
+<h2>락으로 채우기</h2>
+<pre><code class="language-java">public ItemView get(long id) {
+    String key = &quot;item:&quot; + id;
+    String lockKey = key + &quot;:lock&quot;;
+    for (int attempt = 0; attempt &lt; 50; attempt++) {
+        String cached = redis.opsForValue().get(key);
+        if (cached != null) {
+            return read(cached);
+        }
+        String token = UUID.randomUUID().toString();
+        if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(lockKey, token, Duration.ofSeconds(2)))) {
+            try {
+                String again = redis.opsForValue().get(key);     // 락을 잡는 사이 누가 채웠을 수 있다
+                if (again != null) {
+                    return read(again);
+                }
+                ItemView loaded = repository.findView(id);
+                redis.opsForValue().set(key, write(loaded), ttlWithJitter());
+                return loaded;
+            } finally {
+                redis.execute(UNLOCK, List.of(lockKey), token);   // 내가 잡은 락만 푼다
+            }
+        }
+        sleep(20);
+    }
+    throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, &quot;cache fill timeout&quot;);
+}
+
+private Duration ttlWithJitter() {
+    return Duration.ofSeconds(300 + ThreadLocalRandom.current().nextInt(60));
+}
+</code></pre>
+<p>락을 기다리다 시간이 다 되면 DB로 바로 가는 대신 실패를 돌려준다. 여기서 DB로 가버리면 락이 막아주던 몰림을 결국 다시 만들기 때문이다. 오래된 값을 써도 되는 데이터라면, 실패 대신 swr처럼 실제 TTL을 길게 두고 오래된 값을 돌려주는 쪽으로 바꾼다.</p>
+<p><code>@Cacheable</code>로 쓰는 일반적인 캐시라면 TTL 지터만 넣어도 동시 만료는 막을 수 있다. Spring Data Redis 3.2(Spring Boot 3.2)부터 <code>entryTtl</code>에 키와 값으로 TTL을 계산하는 함수(<code>RedisCacheWriter.TtlFunction</code>)를 줄 수 있다. 그보다 낮은 버전에는 이 함수가 없어서, 캐시 이름마다 TTL을 조금씩 다르게 주거나 <code>RedisCacheWriter</code>를 감싸서 <code>put</code>에 넘어오는 TTL에 지터를 더한다.</p>
+<pre><code class="language-java">@Bean
+RedisCacheManager cacheManager(RedisConnectionFactory factory) {
+    RedisCacheConfiguration config = RedisCacheConfiguration.defaultCacheConfig()
+            .entryTtl((key, value) -&gt; Duration.ofSeconds(300 + ThreadLocalRandom.current().nextInt(60)));
+    return RedisCacheManager.builder(factory).cacheDefaults(config).build();
+}
+</code></pre>
+<h2>아주 뜨거운 키는 로컬 캐시를 앞에 둔다</h2>
+<p>초당 수만 번 읽히는 키는 Redis 자체가 부담이 된다. Redis Cluster라면 그 키가 있는 노드 하나에 트래픽이 몰린다. 이런 키는 애플리케이션 안에 짧은 TTL의 로컬 캐시를 하나 더 둔다. Caffeine의 <code>refreshAfterWrite</code>는 swr과 같은 방식으로 동작한다. 갱신 시점이 지나면 다음 요청에 기존 값을 돌려주면서 백그라운드에서 다시 읽는다.</p>
+<pre><code class="language-java">@Component
+public class HotItemCache {
+
+    private final LoadingCache&lt;Long, ItemView&gt; local;
+
+    public HotItemCache(ItemCache itemCache) {
+        this.local = Caffeine.newBuilder()
+                .maximumSize(10_000)
+                .refreshAfterWrite(Duration.ofSeconds(5))    // 5초가 지나면 백그라운드에서 갱신 (그동안 기존 값)
+                .expireAfterWrite(Duration.ofSeconds(30))    // 30초 동안 갱신에 실패하면 버린다
+                .build(itemCache::get);                      // 로컬에 없으면 Redis(위의 ItemCache)로
+    }
+
+    public ItemView get(long id) {
+        return local.get(id);
+    }
+}
+</code></pre>
+<p><code>build</code>에 넘기는 로더가 생성자에서 주입받은 빈을 쓰기 때문에, 필드 초기화가 아니라 생성자 안에서 만든다. 필드 초기화 시점에는 아직 주입 전이라 <code>null</code>을 잡게 된다.</p>
+<p>이렇게 하면 Redis에 가는 요청이 파드 수 × (1 / 5초) 정도로 줄어든다. 대신 데이터가 바뀌어도 각 파드의 로컬 캐시는 최대 5초 동안 옛 값을 들고 있다. 즉시 반영이 필요하면 변경 이벤트를 Redis Pub/Sub이나 Kafka로 모든 파드에 보내서 로컬 캐시를 지우게 하는데, 이 경로도 실패할 수 있으니 짧은 TTL은 그대로 유지한다.</p>
+<hr/>
+<h1>정리</h1>
+<table><thead><tr><th>문제</th><th>대책</th><th>대가</th></tr></thead><tbody><tr><td>스탬피드 (오래된 값 허용)</td><td>stale-while-revalidate</td><td>메모리, 갱신 실패 시 오래된 값 노출</td></tr><tr><td>스탬피드 (오래된 값 불가)</td><td>키 단위 분산 락</td><td>만료 순간 잠깐의 대기</td></tr><tr><td>스탬피드 (락 불가)</td><td>XFetch 조기 갱신</td><td>요청이 많으면 여러 번 계산</td></tr><tr><td>동시 만료</td><td>TTL 지터</td><td>없음에 가까움</td></tr><tr><td>없는 키 조회</td><td>negative caching, 블룸 필터</td><td>생긴 직후의 짧은 오답</td></tr><tr><td>지운 뒤 옛 값 재등장</td><td>커밋 후 삭제 + 버전 비교 (또는 지연 재삭제)</td><td>버전 컬럼 필요 (지연 재삭제는 시간에 기댐)</td></tr><tr><td>아주 뜨거운 키</td><td>로컬 캐시 + refreshAfterWrite</td><td>파드마다 짧은 불일치</td></tr></tbody></table>
+<ul>
+<li>캐시의 문제는 대부분 캐시가 비는 순간에 생긴다. 히트율보다 미스가 몰리는 순간을 먼저 본다.</li>
+<li>같은 키의 동시 미스는 하나만 DB에 가게 한다. 오래된 값을 써도 되면 아무도 기다리지 않게 swr로 한다.</li>
+<li>확률적 조기 갱신은 요청이 아주 많은 키에서는 혼자로는 부족하다. 락과 같이 쓴다.</li>
+<li>TTL에는 항상 지터를 넣는다.</li>
+<li>없다는 결과도 짧게 캐시한다.</li>
+<li>캐시 삭제는 커밋 이후에 하고, 늦게 들어오는 옛 값은 버전으로 거부한다.</li>
+<li><code>@Cacheable(sync = true)</code>가 무엇을 막아주는지는 캐시 구현과 버전마다 다르다. Spring Data Redis 3.4 이상의 기본 설정에서는 막아주지 않는다.</li>
+</ul>
+<p>스탬피드 실험에서 naive가 만료 한 번에 DB 호출을 백 개 넘게 만드는 걸 보고, 캐시를 붙였다는 사실만으로는 DB를 보호한다고 말할 수 없다는 생각이 들었다. 평소의 히트율이 99%여도, 만료되는 그 순간에는 0%다. 그리고 <code>sync = true</code>를 붙여두고 안심했다면, 그게 우리 버전에서 아무것도 안 잠근다는 건 소스를 열어보기 전까지 몰랐을 거다. 캐시는 평소가 아니라 비는 순간을 기준으로 설계해야 하는 것 같다.</p>
+<hr/>
+<h1>참고</h1>
+<ul>
+<li><a href="https://www.vldb.org/pvldb/vol8/p886-vattani.pdf">Vattani, Chierichetti, Lowenstein, Optimal Probabilistic Cache Stampede Prevention (VLDB 2015)</a></li>
+<li><a href="https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala">Nishtala et al., Scaling Memcache at Facebook (NSDI 2013)</a></li>
+<li><a href="https://docs.spring.io/spring-framework/reference/integration/cache/annotations.html">Spring Framework Reference, Declarative Annotation-based Caching (Synchronized Caching)</a></li>
+<li><a href="https://github.com/spring-projects/spring-data-redis/blob/3.5.0/src/main/java/org/springframework/data/redis/cache/RedisCache.java">Spring Data Redis, RedisCache 소스 (3.5.0)</a></li>
+<li><a href="https://github.com/spring-projects/spring-data-redis/blob/3.5.0/src/main/java/org/springframework/data/redis/cache/DefaultRedisCacheWriter.java">Spring Data Redis, DefaultRedisCacheWriter 소스 (3.5.0)</a></li>
+<li><a href="https://github.com/ben-manes/caffeine/wiki/Refresh">Caffeine, Refresh</a></li>
+<li><a href="https://redis.io/docs/latest/commands/set/">Redis, SET command (NX, PX)</a></li>
+</ul></article></div></div>
+  </body>
+</html>
