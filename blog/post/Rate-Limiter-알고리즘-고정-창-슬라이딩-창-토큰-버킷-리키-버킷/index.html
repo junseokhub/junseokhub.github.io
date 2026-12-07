@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>Rate Limiter 알고리즘 (고정 창, 슬라이딩 창, 토큰 버킷, 리키 버킷) | Record, Then Build</title>
+    <meta name="description" content="Intro API를 외부에 열면 언젠가 한 클라이언트가 초당 수천 번을 호출한다. 버그가 있는 재시도 루프일 수도 있고, 크롤러일 수도 있고, 의도적인 공격일 수도 있다. 이 한 클라이언트 때문에 다른 모든 사용자의 요청이 느려지지 " />
+    <meta property="og:title" content="Rate Limiter 알고리즘 (고정 창, 슬라이딩 창, 토큰 버킷, 리키 버킷) | Record, Then Build" />
+    <meta property="og:description" content="Intro API를 외부에 열면 언젠가 한 클라이언트가 초당 수천 번을 호출한다. 버그가 있는 재시도 루프일 수도 있고, 크롤러일 수도 있고, 의도적인 공격일 수도 있다. 이 한 클라이언트 때문에 다른 모든 사용자의 요청이 느려지지 " />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://junseokhub.github.io/blog/post/Rate-Limiter-%EC%95%8C%EA%B3%A0%EB%A6%AC%EC%A6%98-%EA%B3%A0%EC%A0%95-%EC%B0%BD-%EC%8A%AC%EB%9D%BC%EC%9D%B4%EB%94%A9-%EC%B0%BD-%ED%86%A0%ED%81%B0-%EB%B2%84%ED%82%B7-%EB%A6%AC%ED%82%A4-%EB%B2%84%ED%82%B7/" />
+    <link rel="canonical" href="https://junseokhub.github.io/blog/post/Rate-Limiter-%EC%95%8C%EA%B3%A0%EB%A6%AC%EC%A6%98-%EA%B3%A0%EC%A0%95-%EC%B0%BD-%EC%8A%AC%EB%9D%BC%EC%9D%B4%EB%94%A9-%EC%B0%BD-%ED%86%A0%ED%81%B0-%EB%B2%84%ED%82%B7-%EB%A6%AC%ED%82%A4-%EB%B2%84%ED%82%B7/" />
+    <style>
+      /* 프리렌더된 정적 콘텐츠는 크롤러용 — 사용자에겐 숨겨 FOUC 방지 */
+      #root > .prerender-content { display: none; }
+    </style>
+    <script>
+      // GitHub Pages SPA 라우팅 복원
+      (function() {
+        var p = window.location.search.match(/p=([^&]*)/);
+        if (p) {
+          window.history.replaceState(null, null,
+            decodeURIComponent(p[1]) +
+            (window.location.search.match(/q=([^&]*)/) ? '?' + decodeURIComponent(window.location.search.match(/q=([^&]*)/)[1]) : '') +
+            window.location.hash
+          );
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-ChJX6sYv.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BWZwmn4b.css">
+  </head>
+  <body>
+    <div id="root"><div class="prerender-content"><article><h1>Rate Limiter 알고리즘 (고정 창, 슬라이딩 창, 토큰 버킷, 리키 버킷)</h1><p>Architecture · 2026-12-07</p><h1>Intro</h1>
+<p>API를 외부에 열면 언젠가 한 클라이언트가 초당 수천 번을 호출한다. 버그가 있는 재시도 루프일 수도 있고, 크롤러일 수도 있고, 의도적인 공격일 수도 있다. 이 한 클라이언트 때문에 다른 모든 사용자의 요청이 느려지지 않게 하려면, 클라이언트마다 일정 시간에 처리할 요청 수를 제한해야 한다. 이게 Rate Limiter다.</p>
+<p>구현 자체는 어렵지 않아 보인다. 1분에 100번이면, 1분마다 카운터를 0으로 돌리고 100을 넘으면 거절하면 된다. 그런데 이 단순한 방식은 창이 바뀌는 순간 한도의 두 배를 통과시키고, 서버가 여러 대면 카운터를 어디에 둘지부터 정해야 하고, 확인과 증가 사이에 다른 서버의 요청이 끼어들면 한도를 넘는다. 알고리즘마다 무엇을 정확하게 지키고 무엇을 양보하는지가 다르다.</p>
+<p>이번엔 대표적인 알고리즘 네 가지를 정리하고, 각각을 Redis Lua 스크립트로 구현해서 같은 요청 패턴에 어떻게 반응하는지 실험해본다. 창 경계의 몰림, 순간적인 버스트, 여러 서버의 동시 요청, 구현 중간에 프로세스가 죽는 경우를 차례로 본다. 각 실험은 가설, 절차, 관찰, 결과 순서로 정리했고, 결과 표의 관찰 칸은 직접 돌려서 채우도록 비워뒀다.</p>
+<hr/>
+<h1>네 가지 알고리즘</h1>
+<h2>고정 창 (Fixed Window)</h2>
+<p>시간을 일정한 창(예를 들어 1초)으로 자르고, 창마다 카운터 하나를 둔다. 요청이 오면 지금 창의 카운터를 올리고, 한도를 넘으면 거절한다. 키 하나에 숫자 하나라 가장 가볍고 단순하다.</p>
+<p>문제는 창의 경계다. 한도가 1초에 100건이면, 0.9<del>1.0초 사이에 100건, 1.0</del>1.1초 사이에 100건을 보내면 둘 다 각자의 창에서는 한도 안이다. 0.2초 동안 200건이 통과한다.</p>
+<h2>슬라이딩 로그 (Sliding Window Log)</h2>
+<p>허용한 요청의 시각을 전부 저장한다. 요청이 오면 지금으로부터 창 길이보다 오래된 기록을 지우고, 남은 기록이 한도보다 적으면 허용한다. 어느 순간을 기준으로 잘라도 정확히 한도를 지킨다. 대신 클라이언트마다 한도만큼의 기록을 저장해야 해서, 한도가 크면 메모리를 많이 쓴다.</p>
+<h2>슬라이딩 창 카운터 (Sliding Window Counter)</h2>
+<p>고정 창의 카운터를 쓰되, 이전 창의 카운터를 지금 창과 겹치는 비율만큼 더해서 추정한다. 지금 창이 30% 지났다면 <code>이전 창 × 0.7 + 지금 창</code>이 지금까지 1초 동안의 요청 수라고 보는 거다. 이전 창의 요청이 고르게 퍼져 있었다고 가정하는 근사라 정확하지는 않지만, 키 두 개로 고정 창의 경계 문제를 대부분 막는다. Cloudflare가 이 방식을 쓴다고 소개한 적이 있다.</p>
+<h2>토큰 버킷 (Token Bucket)</h2>
+<p>버킷에 토큰이 일정한 속도로 채워지고, 버킷의 용량을 넘으면 넘친다. 요청은 토큰을 하나 꺼내야 통과한다. 평균적으로는 채워지는 속도만큼만 통과하지만, 버킷에 토큰이 쌓여 있으면 그만큼의 순간적인 몰림(버스트)은 한꺼번에 통과한다. 저장할 건 남은 토큰 수와 마지막 계산 시각 두 개뿐이다. 클라이언트가 잠깐 몰아서 보내는 건 허용하고, 꾸준히 넘치는 건 막고 싶을 때 가장 자연스럽다. Spring Cloud Gateway의 <code>RedisRateLimiter</code>가 이 방식이다.</p>
+<h2>리키 버킷 (Leaky Bucket)</h2>
+<p>들어온 요청을 버킷(큐)에 담고, 버킷 바닥의 구멍으로 일정한 속도로만 내보낸다. 버킷이 차면 새 요청은 버린다. 토큰 버킷이 통과 여부를 정하는 데서 끝난다면, 리키 버킷은 실제로 요청을 기다리게 해서 내보내는 속도 자체를 평평하게 만든다. Nginx의 <code>limit_req</code>가 이 방식이다. <code>burst</code>로 버킷 크기를 정하고, <code>nodelay</code>를 주면 버킷 안의 요청을 기다리게 하지 않고 바로 처리해서 토큰 버킷과 비슷하게 동작한다. 기다리게 하지 않고 통과 여부만 판단하는 리키 버킷은 GCRA(Generic Cell Rate Algorithm)라는 이름으로도 구현되는데, 다음 요청이 허용되는 이론적인 시각 하나만 저장해서 토큰 버킷과 같은 결과를 낸다.</p>
+<table><thead><tr><th>알고리즘</th><th>저장하는 것</th><th>창 경계 몰림</th><th>버스트</th><th>정확도</th></tr></thead><tbody><tr><td>고정 창</td><td>창마다 카운터 1개</td><td>한도의 2배까지 통과</td><td>창 안에서 한도만큼</td><td>낮음</td></tr><tr><td>슬라이딩 로그</td><td>허용한 요청 시각 전부</td><td>없음</td><td>창 안에서 한도만큼</td><td>정확</td></tr><tr><td>슬라이딩 창 카운터</td><td>카운터 2개</td><td>대부분 막음</td><td>창 안에서 한도만큼</td><td>근사</td></tr><tr><td>토큰 버킷</td><td>토큰 수, 시각</td><td>버킷 용량만큼 허용</td><td>용량만큼 허용</td><td>평균 속도는 정확</td></tr><tr><td>리키 버킷 (큐)</td><td>큐</td><td>없음</td><td>큐에 담아 지연</td><td>내보내는 속도가 일정</td></tr></tbody></table>
+<hr/>
+<h1>실험 환경</h1>
+<p>Redis 7.4 하나와 실험 프로그램을 돌릴 Java 21 파드를 띄운다. 여러 대의 애플리케이션 서버가 Redis 하나를 같이 보고 한도를 지키는 구조를 흉내낸다.</p>
+<p>실험 프로그램은 의존성 없는 Java 파일 하나(<code>RateLab.java</code>)다. Redis의 텍스트 프로토콜(RESP)을 직접 주고받는 작은 클라이언트를 넣었고, 네 알고리즘은 모두 Lua 스크립트로 구현했다. Redis는 스크립트 하나를 다른 명령과 섞지 않고 한 번에 실행하기 때문에, 읽고 판단하고 쓰는 과정이 원자적으로 끝난다.</p>
+<p>스크립트는 현재 시각을 인자로 받는다. 인자가 비어 있으면 Redis 서버의 <code>TIME</code>을 쓴다. 운영에서는 Redis의 시각을 쓰는 게 맞다. 애플리케이션 서버마다 시계가 조금씩 다르면, 같은 클라이언트의 요청을 서버마다 다른 창에 넣게 되기 때문이다. 실험에서는 시각을 직접 넘겨서, 0.9초에 100건을 보내는 식의 상황을 매번 똑같이 재현한다.</p>
+<pre><code class="language-lua">-- 공통: ARGV[1]이 비어 있으면 Redis 서버 시각을 쓴다
+local now = tonumber(ARGV[1])
+if not now then
+  local t = redis.call(&#x27;TIME&#x27;)
+  now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+</code></pre>
+<pre><code class="language-lua">-- 고정 창: 창마다 카운터 하나. ARGV: now, limit, windowMs
+local limit, window = tonumber(ARGV[2]), tonumber(ARGV[3])
+local key = KEYS[1] .. &#x27;:&#x27; .. math.floor(now / window)
+local count = redis.call(&#x27;INCR&#x27;, key)
+if count == 1 then redis.call(&#x27;PEXPIRE&#x27;, key, window * 2) end
+if count &lt;= limit then return 1 end
+return 0
+</code></pre>
+<pre><code class="language-lua">-- 슬라이딩 로그: 허용한 요청의 시각을 전부 저장. ARGV: now, limit, windowMs, member
+local limit, window = tonumber(ARGV[2]), tonumber(ARGV[3])
+redis.call(&#x27;ZREMRANGEBYSCORE&#x27;, KEYS[1], 0, now - window)
+if redis.call(&#x27;ZCARD&#x27;, KEYS[1]) &lt; limit then
+  redis.call(&#x27;ZADD&#x27;, KEYS[1], now, ARGV[4])
+  redis.call(&#x27;PEXPIRE&#x27;, KEYS[1], window)
+  return 1
+end
+return 0
+</code></pre>
+<pre><code class="language-lua">-- 슬라이딩 창 카운터: 이전 창의 카운터를 겹치는 비율만큼 더한다. ARGV: now, limit, windowMs
+local limit, window = tonumber(ARGV[2]), tonumber(ARGV[3])
+local current = math.floor(now / window)
+local curKey, prevKey = KEYS[1] .. &#x27;:&#x27; .. current, KEYS[1] .. &#x27;:&#x27; .. (current - 1)
+local prev = tonumber(redis.call(&#x27;GET&#x27;, prevKey) or &#x27;0&#x27;)
+local cur = tonumber(redis.call(&#x27;GET&#x27;, curKey) or &#x27;0&#x27;)
+local elapsed = (now % window) / window
+if prev * (1 - elapsed) + cur &lt; limit then
+  redis.call(&#x27;INCR&#x27;, curKey)
+  redis.call(&#x27;PEXPIRE&#x27;, curKey, window * 2)
+  return 1
+end
+return 0
+</code></pre>
+<p>토큰 버킷 스크립트는 뒤의 Spring 필터에 그대로 들어간다. 토큰 수와 마지막 계산 시각만 저장하고, <code>{허용, 남은 토큰, 다음 토큰까지 ms}</code>를 돌려준다.</p>
+<table><thead><tr><th>명령</th><th>하는 일</th></tr></thead><tbody><tr><td><code>boundary</code></td><td>창 경계에서 한도의 두 배가 통과하는지 (fixed, log, counter, token)</td></tr><tr><td><code>burst</code></td><td>순간 몰림 뒤 꾸준한 요청 (fixed, token)</td></tr><tr><td><code>race</code></td><td>확인과 증가를 따로 하면 동시 요청에서 한도를 넘는지 (non-atomic, lua)</td></tr><tr><td><code>expire-crash</code></td><td><code>INCR</code> 뒤 <code>EXPIRE</code> 전에 죽으면</td></tr><tr><td><code>memory</code></td><td>알고리즘별 키 하나의 메모리</td></tr></tbody></table>
+<hr/>
+<h1>창 경계의 몰림</h1>
+<p>한도는 1초에 100건이다. 토큰 버킷은 용량 100, 초당 100개 충전으로 같은 한도를 준다. 0.9<del>0.999초에 1ms 간격으로 100건, 1.0</del>1.099초에 100건을 보낸다. 0.2초 동안 200건이다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>고정 창은 두 묶음이 서로 다른 창에 들어가서 200건을 모두 통과시킨다. 슬라이딩 로그는 어느 1초를 잘라도 100건을 넘지 않게 해서 두 번째 묶음을 전부 거절한다. 슬라이딩 창 카운터는 두 번째 묶음 초반에 이전 창의 100건이 거의 그대로 반영돼서 몇 건만 통과시킨다. 토큰 버킷은 처음에 가득 찬 100개를 다 쓰고, 그 뒤 0.2초 동안 새로 채워진 만큼만 통과시킨다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">java RateLab.java boundary
+</code></pre>
+<table><thead><tr><th>알고리즘</th><th>예상 (첫 묶음 / 둘째 묶음 / 합계)</th><th>관찰</th></tr></thead><tbody><tr><td>fixed</td><td>100 / 100 / 200</td><td></td></tr><tr><td>log</td><td>100 / 0 / 100</td><td></td></tr><tr><td>counter</td><td>100 / 10 근처 / 110 근처</td><td></td></tr><tr><td>token</td><td>100 / 20 근처 / 120 근처</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>시각을 직접 넣었기 때문에 이 결과는 누가 돌려도 같다. 고정 창이 경계에서 두 배를 통과시키는 게 문제가 되는 경우는, 한도가 보호하려는 대상이 순간 처리량일 때다. 하루 API 호출 한도처럼 긴 창의 총량을 세는 용도라면 고정 창으로도 충분하다. 토큰 버킷이 120건 가까이 통과시킨 건 결함이 아니라 설계다. 쌓아둔 토큰만큼은 몰아서 써도 된다는 규칙이고, 그 크기는 용량으로 정한다.</li>
+</ul>
+</li>
+</ul>
+<h1>버스트와 꾸준한 요청</h1>
+<p>한도는 초당 10건이다. 토큰 버킷은 용량을 20으로 줬다. 처음에 50건이 한꺼번에 오고, 이어서 0.05초마다 1건씩(초당 20건) 5초 동안 온다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>고정 창은 처음 몰림에서 10건만 통과시키고, 그 뒤로 매초 10건씩 통과시킨다. 토큰 버킷은 처음에 쌓여 있던 20건을 바로 통과시키고, 첫 1초 동안 새로 채워진 9~10건을 더 통과시킨다. 그 뒤로는 초당 10건씩이다. 장기적인 평균은 둘 다 초당 10건이다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">java RateLab.java burst
+</code></pre>
+<table><thead><tr><th>알고리즘</th><th>예상 초별 허용 수</th><th>예상 합계</th><th>관찰</th></tr></thead><tbody><tr><td>fixed</td><td>[10, 10, 10, 10, 10]</td><td>50</td><td></td></tr><tr><td>token</td><td>[29 근처, 10, 10, 10, 10]</td><td>69 근처</td><td></td></tr><tr><td>token, 21번째 요청</td><td>[0, 0, 100] (거절, 남은 토큰 0, 100ms 뒤 재시도)</td><td></td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>토큰 버킷은 거절할 때 다음 토큰이 언제 생기는지를 정확히 계산할 수 있다. 이걸 <code>Retry-After</code> 헤더로 돌려주면, 잘 만든 클라이언트는 그만큼 기다렸다가 다시 보낸다. 무작정 다시 보내는 클라이언트보다 서버 부담이 훨씬 적다. 사용자가 화면을 열 때 여러 API를 한꺼번에 부르는 서비스라면, 이런 정상적인 몰림을 거절하지 않는 토큰 버킷이 맞다.</li>
+</ul>
+</li>
+</ul>
+<h1>여러 서버가 같은 카운터를 볼 때</h1>
+<p>애플리케이션 서버 50대가 동시에 같은 클라이언트의 요청을 10건씩 받는다고 하자. 한도는 100건이다. 각 스레드가 자기 Redis 커넥션을 따로 쓰게 해서 서버 50대를 흉내냈다.</p>
+<p>비교하는 방식은 두 가지다.</p>
+<ul>
+<li>
+<p>non-atomic</p>
+<ul>
+<li><code>GET</code>으로 지금 카운터를 읽고, 애플리케이션에서 한도와 비교하고, 통과면 <code>INCR</code>한다.</li>
+</ul>
+</li>
+<li>
+<p>lua</p>
+<ul>
+<li>비교와 증가를 Lua 스크립트 하나로 한다.</li>
+</ul>
+</li>
+<li>
+<p>가설</p>
+<ul>
+<li>non-atomic은 여러 서버가 같은 순간에 같은 값(예를 들어 99)을 읽고 모두 통과시켜서 100건을 넘긴다. lua는 정확히 100건만 통과시킨다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">java RateLab.java race
+</code></pre>
+<table><thead><tr><th>방식</th><th>예상 허용 수 (500건 중)</th><th>관찰</th></tr></thead><tbody><tr><td>non-atomic</td><td>100보다 많음</td><td></td></tr><tr><td>lua</td><td>100</td><td></td></tr></tbody></table>
+<pre><code class="language-java">// non-atomic: 읽고, 애플리케이션에서 비교하고, 그다음 증가시킨다
+Object v = redis.call(&quot;GET&quot;, &quot;rl:race:nonatomic&quot;);
+long count = v == null ? 0 : Long.parseLong((String) v);
+if (count &lt; limit) redis.call(&quot;INCR&quot;, &quot;rl:race:nonatomic&quot;);
+</code></pre>
+<p><code>INCR</code>을 먼저 하고 그 결과로 판단하면 같은 문제는 생기지 않는다. <code>INCR</code>은 그 자체로 원자적이라서, 결과가 한도 이하일 때만 통과시키면 된다. 문제는 읽기와 쓰기 사이에 판단을 끼워 넣을 때 생긴다. 슬라이딩 로그나 토큰 버킷처럼 판단에 여러 값이 필요한 알고리즘은 그래서 Lua 스크립트로 구현한다.</p>
+<h1>INCR과 EXPIRE 사이에서 죽으면</h1>
+<p>고정 창을 Lua 없이 구현할 때 흔한 코드는 이렇다. 카운터를 <code>INCR</code>하고, 결과가 1이면(이 창의 첫 요청이면) <code>EXPIRE</code>를 건다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li><code>INCR</code> 직후, <code>EXPIRE</code>를 보내기 전에 프로세스가 죽으면 그 키는 만료 없이 남는다. 이후 요청들은 결과가 1이 아니라서 아무도 <code>EXPIRE</code>를 걸지 않는다. 카운터가 한도에 도달하면 그 클라이언트는 영원히 거절된다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">java RateLab.java expire-crash
+</code></pre>
+<table><thead><tr><th>단계</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>INCR만 한 직후 TTL</td><td>-1 (만료 없음)</td><td></td></tr><tr><td>요청 10건 뒤</td><td>count=10, TTL=-1</td><td></td></tr><tr><td><code>EXPIRE key 60 NX</code> 뒤</td><td>TTL=60</td><td></td></tr><tr><td><code>EXPIRE key 60 NX</code>를 한 번 더</td><td>TTL 그대로 (재설정 안 됨)</td><td></td></tr></tbody></table>
+<p>해결 방법은 두 가지다. Lua 스크립트로 <code>INCR</code>과 <code>PEXPIRE</code>를 묶거나, Redis 7.0부터 생긴 <code>EXPIRE ... NX</code>를 요청마다 같이 보낸다. <code>NX</code>는 만료가 없을 때만 거는 옵션이라, 매번 보내도 이미 걸린 만료를 늘리지 않는다. 위의 고정 창 스크립트는 첫 요청일 때만 만료를 거는데, 스크립트 전체가 원자적으로 실행되니 중간에 끊길 일이 없다.</p>
+<h1>알고리즘별 메모리</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>한도가 1,000건일 때 슬라이딩 로그는 요청 시각 1,000개를 저장해서 키 하나가 100KB를 넘는다. 나머지는 100바이트 안팎이다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">java RateLab.java memory
+</code></pre>
+<table><thead><tr><th>알고리즘</th><th>예상 바이트</th><th>관찰</th></tr></thead><tbody><tr><td>fixed</td><td>수십~100</td><td></td></tr><tr><td>log</td><td>100KB 이상</td><td></td></tr><tr><td>counter</td><td>수십~100 (실험 순간에는 창이 하나라 키 1개)</td><td></td></tr><tr><td>token</td><td>100 안팎</td><td></td></tr></tbody></table>
+<p>클라이언트가 10만 명이면 슬라이딩 로그는 이것만으로 10GB가 넘는다. 정확도가 꼭 필요하고 한도가 작은 경우(예를 들어 로그인 시도 5회)에만 쓰고, 일반적인 API 한도에는 토큰 버킷이나 슬라이딩 창 카운터를 쓴다.</p>
+<hr/>
+<h1>어디에 둘 것인가</h1>
+<table><thead><tr><th>위치</th><th>기준</th><th>장점</th><th>대가</th></tr></thead><tbody><tr><td>API Gateway</td><td>클라이언트(API 키, 사용자, IP)</td><td>서비스에 들어오기 전에 막는다</td><td>서비스 안의 비싼 작업은 모른다</td></tr><tr><td>서비스</td><td>리소스, 작업 종류</td><td>비싼 작업만 따로 제한할 수 있다</td><td>서비스마다 구현해야 한다</td></tr><tr><td>의존성 앞</td><td>동시 실행 수</td><td>DB, 외부 API를 직접 보호한다</td><td>요청 수가 아니라 동시성 제한이다</td></tr></tbody></table>
+<p>보통은 게이트웨이에서 클라이언트별로 넓게 막고, 서비스 안에서는 검색이나 파일 생성처럼 비싼 작업만 따로 막는다. 외부 API처럼 상대가 정한 한도가 있는 의존성 앞에는, 우리 쪽에서 그 한도보다 조금 낮게 다시 제한해서 상대에게 거절당하기 전에 스스로 줄인다.</p>
+<h2>분산 한도와 로컬 한도</h2>
+<p>Redis 같은 공유 저장소에 카운터를 두면, 서버가 몇 대든 한도가 정확하다. 대신 모든 요청이 Redis를 한 번씩 거치고, Redis가 장애 지점이 된다. 각 서버가 메모리에 따로 카운터를 들고 <code>전체 한도 / 서버 수</code>씩 나눠 가지면 Redis가 필요 없고 빠르다. 대신 로드밸런서가 요청을 고르게 나누지 않으면 한도가 틀어지고, 서버 수가 바뀔 때마다 나눈 값도 바꿔야 한다.</p>
+<p>Redis가 응답하지 않을 때 요청을 통과시킬지(fail-open) 거절할지(fail-closed)도 정해야 한다. 한도가 서비스 보호용이라면 Redis 장애 때문에 서비스 전체를 막는 건 손해라서 통과시키는 쪽이 보통이다. 한도가 비용이나 보안(로그인 시도, 문자 발송)과 직결되면 거절하는 쪽이 맞다. 통과시키더라도, Redis 장애 동안은 서버마다 로컬 한도로 대신 막는 식으로 이중으로 두면 안전하다.</p>
+<h2>Redis Cluster에서</h2>
+<p>슬라이딩 창 카운터는 이전 창과 지금 창의 키 두 개를 한 스크립트에서 다룬다. Redis Cluster에서 한 스크립트가 다루는 키는 모두 같은 슬롯에 있어야 하니, 실험 프로그램처럼 <code>{rl:user:42}</code> 같은 해시 태그로 묶는다. Spring Cloud Gateway도 토큰 수와 시각 두 키를 <code>request_rate_limiter.{route.id}.tokens</code>처럼 해시 태그로 묶는다.</p>
+<hr/>
+<h1>Spring에서 적용하기</h1>
+<p>게이트웨이를 Spring Cloud Gateway로 쓴다면 <code>RequestRateLimiter</code> 필터와 <code>RedisRateLimiter</code>가 이미 토큰 버킷을 Redis Lua 스크립트로 구현해두었다. 소스를 보면 스크립트에 현재 시각을 넘기지 않아서 Redis의 <code>TIME</code>을 쓰는데, 초 단위만 쓰기 때문에 토큰이 1초 단위로 채워진다. 초당 몇 건 수준의 한도라면 충분하고, 밀리초 단위로 고르게 채워야 한다면 직접 구현한 리미터를 넣을 수 있다.</p>
+<p>서비스 안에서 직접 쓴다면, 실험의 토큰 버킷 스크립트를 그대로 필터에 붙인다.</p>
+<pre><code class="language-java">@Component
+public class RateLimitFilter extends OncePerRequestFilter {
+
+    private static final RedisScript&lt;List&gt; TOKEN_BUCKET = RedisScript.of(&quot;&quot;&quot;
+            local t = redis.call(&#x27;TIME&#x27;)
+            local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+            local capacity, rate = tonumber(ARGV[1]), tonumber(ARGV[2]) / 1000
+            local state = redis.call(&#x27;HMGET&#x27;, KEYS[1], &#x27;tokens&#x27;, &#x27;ts&#x27;)
+            local tokens = tonumber(state[1]) or capacity
+            local ts = tonumber(state[2]) or now
+            tokens = math.min(capacity, tokens + math.max(0, now - ts) * rate)
+            local allowed = 0
+            if tokens &gt;= 1 then tokens = tokens - 1; allowed = 1 end
+            redis.call(&#x27;HSET&#x27;, KEYS[1], &#x27;tokens&#x27;, tokens, &#x27;ts&#x27;, now)
+            redis.call(&#x27;PEXPIRE&#x27;, KEYS[1], math.ceil(capacity / rate))
+            local retryAfter = 0
+            if allowed == 0 then retryAfter = math.ceil((1 - tokens) / rate) end
+            return { allowed, math.floor(tokens), retryAfter }
+            &quot;&quot;&quot;, List.class);
+
+    private static final int CAPACITY = 20;
+    private static final int RATE_PER_SECOND = 10;
+
+    private final StringRedisTemplate redis;
+
+    public RateLimitFilter(StringRedisTemplate redis) {
+        this.redis = redis;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+            throws ServletException, IOException {
+        String client = Optional.ofNullable(request.getHeader(&quot;X-Api-Key&quot;)).orElse(request.getRemoteAddr());
+        List&lt;?&gt; result;
+        try {
+            result = redis.execute(TOKEN_BUCKET, List.of(&quot;{rl:&quot; + client + &quot;}&quot;),
+                    String.valueOf(CAPACITY), String.valueOf(RATE_PER_SECOND));
+        } catch (DataAccessException e) {
+            chain.doFilter(request, response);      // Redis 장애 시 통과 (fail-open)
+            return;
+        }
+        long allowed = (Long) result.get(0);
+        response.setHeader(&quot;X-RateLimit-Remaining&quot;, String.valueOf(result.get(1)));
+        if (allowed == 1) {
+            chain.doFilter(request, response);
+            return;
+        }
+        long retryAfterMs = (Long) result.get(2);
+        response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+        response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(Math.max(1, (retryAfterMs + 999) / 1000)));
+    }
+}
+</code></pre>
+<p>거절은 HTTP 429(Too Many Requests)로 하고, <code>Retry-After</code> 헤더에 몇 초 뒤에 다시 보내라고 알려준다. <code>Retry-After</code>는 초 단위 정수라서 올림해서 넣는다. 남은 한도를 알려주는 헤더는 아직 표준이 정해지지 않아서 <code>X-RateLimit-*</code>가 흔하고, IETF에서 <code>RateLimit</code> 헤더를 표준으로 만드는 작업이 진행 중이다.</p>
+<p><code>request.getRemoteAddr()</code>는 로드밸런서나 Ingress 뒤에서는 그 장비의 IP가 된다. IP로 제한한다면 <code>X-Forwarded-For</code>를 신뢰할 수 있는 프록시가 붙인 값만 쓰도록 설정해야 한다(Spring Boot의 <code>server.forward-headers-strategy</code>). 클라이언트가 보낸 헤더를 그대로 믿으면 헤더만 바꿔서 한도를 우회할 수 있다.</p>
+<p>라이브러리를 쓴다면 Bucket4j가 토큰 버킷을 Redis, Hazelcast 같은 여러 저장소 위에서 제공한다. 직접 구현과 비교하면 검증된 구현과 여러 한도 조합(분당 100건 그리고 시간당 1,000건 같은)을 바로 쓸 수 있고, 대신 라이브러리의 저장 형식과 동작을 따라야 한다.</p>
+<hr/>
+<h1>정리</h1>
+<table><thead><tr><th>상황</th><th>알고리즘</th></tr></thead><tbody><tr><td>일반적인 API 한도, 정상적인 몰림은 허용</td><td>토큰 버킷</td></tr><tr><td>몰림 없이 처리 속도를 평평하게</td><td>리키 버킷 (큐)</td></tr><tr><td>순간 몰림을 막되 가볍게</td><td>슬라이딩 창 카운터</td></tr><tr><td>작은 한도를 정확하게 (로그인 시도 등)</td><td>슬라이딩 로그</td></tr><tr><td>긴 기간의 총량 (일일 한도)</td><td>고정 창</td></tr></tbody></table>
+<ul>
+<li>고정 창은 경계에서 한도의 두 배까지 통과시킨다.</li>
+<li>토큰 버킷은 용량만큼의 몰림을 허용하고 평균 속도를 지킨다. 거절할 때 다시 보낼 시각을 정확히 알려줄 수 있다.</li>
+<li>여러 서버가 같은 한도를 지키려면 판단과 증가를 원자적으로 한다. 판단에 값이 여러 개 필요하면 Lua 스크립트로 한다.</li>
+<li><code>INCR</code>과 <code>EXPIRE</code>를 따로 보내면 만료 없는 카운터가 남을 수 있다. Lua로 묶거나 <code>EXPIRE NX</code>를 쓴다.</li>
+<li>시각은 애플리케이션 서버가 아니라 Redis의 시각을 쓴다.</li>
+<li>거절은 429와 <code>Retry-After</code>로 한다.</li>
+<li>Redis 장애 때 통과시킬지 거절할지는 한도가 무엇을 보호하는지로 정한다.</li>
+</ul>
+<p>창 경계 실험의 결과를 처음 봤을 때, 고정 창이 200건을 통과시키는 것보다 토큰 버킷이 120건을 통과시킨 게 더 눈에 들어왔다. 한도라고 하면 몇 건을 넘으면 안 된다는 숫자 하나로 생각했는데, 실제로는 평균을 얼마로 지킬지와 순간적으로 얼마까지 허용할지라는 두 개의 숫자를 정하는 일이었다. Rate Limiter를 고른다는 건 그 두 숫자를 어떻게 표현할지를 고르는 것 같다.</p>
+<hr/>
+<h1>참고</h1>
+<ul>
+<li><a href="https://blog.cloudflare.com/counting-things-a-lot-of-different-things/">Cloudflare, How we built rate limiting capable of scaling to millions of domains</a></li>
+<li><a href="https://stripe.com/blog/rate-limiters">Stripe, Scaling your API with rate limiters</a></li>
+<li><a href="https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway/gatewayfilter-factories/requestratelimiter-factory.html">Spring Cloud Gateway, RequestRateLimiter GatewayFilter Factory</a></li>
+<li><a href="https://github.com/spring-cloud/spring-cloud-gateway">Spring Cloud Gateway, request_rate_limiter.lua 소스</a></li>
+<li><a href="https://nginx.org/en/docs/http/ngx_http_limit_req_module.html">NGINX, ngx_http_limit_req_module</a></li>
+<li><a href="https://redis.io/docs/latest/commands/expire/">Redis, EXPIRE (NX 옵션)</a></li>
+<li><a href="https://redis.io/docs/latest/develop/interact/programmability/eval-intro/">Redis, Scripting with Lua</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc6585">RFC 6585, Additional HTTP Status Codes (429)</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9110#name-retry-after">RFC 9110, HTTP Semantics (Retry-After)</a></li>
+<li><a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/">IETF Draft, RateLimit header fields for HTTP</a></li>
+<li><a href="https://github.com/bucket4j/bucket4j">Bucket4j</a></li>
+</ul></article></div></div>
+  </body>
+</html>
