@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>Kafka 핵심 개념 (토픽, 파티션, 로그, 복제, 컨슈머 그룹) | Record, Then Build</title>
+    <meta name="description" content="Intro Kafka를 처음 쓸 때는 메시지 큐처럼 다루게 된다. 프로듀서가 보내고, 컨슈머가 받고, 받으면 사라진다고 생각한다. 그런데 운영하다 보면 이 그림과 맞지 않는 일이 계속 생긴다. 컨슈머가 다 읽었는데 디스크가 줄지 않고" />
+    <meta property="og:title" content="Kafka 핵심 개념 (토픽, 파티션, 로그, 복제, 컨슈머 그룹) | Record, Then Build" />
+    <meta property="og:description" content="Intro Kafka를 처음 쓸 때는 메시지 큐처럼 다루게 된다. 프로듀서가 보내고, 컨슈머가 받고, 받으면 사라진다고 생각한다. 그런데 운영하다 보면 이 그림과 맞지 않는 일이 계속 생긴다. 컨슈머가 다 읽었는데 디스크가 줄지 않고" />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://junseokhub.github.io/blog/post/Kafka-%ED%95%B5%EC%8B%AC-%EA%B0%9C%EB%85%90-%ED%86%A0%ED%94%BD-%ED%8C%8C%ED%8B%B0%EC%85%98-%EB%A1%9C%EA%B7%B8-%EB%B3%B5%EC%A0%9C-%EC%BB%A8%EC%8A%88%EB%A8%B8-%EA%B7%B8%EB%A3%B9/" />
+    <link rel="canonical" href="https://junseokhub.github.io/blog/post/Kafka-%ED%95%B5%EC%8B%AC-%EA%B0%9C%EB%85%90-%ED%86%A0%ED%94%BD-%ED%8C%8C%ED%8B%B0%EC%85%98-%EB%A1%9C%EA%B7%B8-%EB%B3%B5%EC%A0%9C-%EC%BB%A8%EC%8A%88%EB%A8%B8-%EA%B7%B8%EB%A3%B9/" />
+    <style>
+      /* 프리렌더된 정적 콘텐츠는 크롤러용 — 사용자에겐 숨겨 FOUC 방지 */
+      #root > .prerender-content { display: none; }
+    </style>
+    <script>
+      // GitHub Pages SPA 라우팅 복원
+      (function() {
+        var p = window.location.search.match(/p=([^&]*)/);
+        if (p) {
+          window.history.replaceState(null, null,
+            decodeURIComponent(p[1]) +
+            (window.location.search.match(/q=([^&]*)/) ? '?' + decodeURIComponent(window.location.search.match(/q=([^&]*)/)[1]) : '') +
+            window.location.hash
+          );
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-5lretqT9.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BWZwmn4b.css">
+  </head>
+  <body>
+    <div id="root"><div class="prerender-content"><article><h1>Kafka 핵심 개념 (토픽, 파티션, 로그, 복제, 컨슈머 그룹)</h1><p>Architecture · 2026-12-13</p><h1>Intro</h1>
+<p>Kafka를 처음 쓸 때는 메시지 큐처럼 다루게 된다. 프로듀서가 보내고, 컨슈머가 받고, 받으면 사라진다고 생각한다. 그런데 운영하다 보면 이 그림과 맞지 않는 일이 계속 생긴다. 컨슈머가 다 읽었는데 디스크가 줄지 않고, 같은 사용자의 이벤트가 순서가 뒤바뀌어 처리되고, 파티션을 늘렸더니 갑자기 순서가 깨지고, 컨슈머를 하나 더 띄웠는데 처리 속도가 그대로다.</p>
+<p>이건 Kafka가 큐가 아니라 로그이기 때문이다. 메시지는 읽어도 사라지지 않고, 파티션이라는 로그 파일 끝에 계속 쌓이다가 보존 기간이 지나면 파일 단위로 지워진다. 컨슈머는 그 로그의 어디까지 읽었는지(오프셋)만 따로 기억한다. 순서도, 병렬성도, 장애 대응도 전부 이 구조에서 나온다.</p>
+<p>이번엔 쿠버네티스 위에 Strimzi로 Kafka 클러스터(컨트롤러 3대, 브로커 3대)를 띄워서, 키와 파티션, 로그 세그먼트와 보존, 컴팩션, 프로듀서 배치, 컨슈머 그룹, 복제를 하나씩 직접 확인해본다. 메시지 전달 보장(acks, 멱등성, 트랜잭션)과 KRaft는 각각 따로 깊게 다룰 내용이라 여기서는 필요한 만큼만 다룬다. 각 실험은 가설, 절차, 관찰, 결과 순서로 정리했고, 결과 표의 관찰 칸은 직접 돌려서 채우도록 비워뒀다.</p>
+<hr/>
+<h1>Kafka는 로그다</h1>
+<pre><code class="language-text">토픽 lab-keys
+  파티션 0: [0][1][2][3][4][5] ... ← 끝에만 붙는다
+  파티션 1: [0][1][2][3] ...
+  파티션 2: [0][1][2][3][4] ...
+              ↑
+       컨슈머 그룹 A는 파티션 0의 4번까지 읽음 (오프셋 커밋)
+       컨슈머 그룹 B는 파티션 0의 1번까지 읽음
+</code></pre>
+<ul>
+<li>토픽은 이름이 붙은 로그의 묶음이고, 실제 로그는 파티션이다. 파티션 하나는 브로커 디스크의 디렉터리 하나다.</li>
+<li>메시지는 파티션의 끝에만 붙고, 붙는 순서대로 0부터 오프셋이 매겨진다. 메시지는 수정되지 않는다.</li>
+<li>컨슈머는 메시지를 지우지 않는다. 컨슈머 그룹마다 파티션별로 어디까지 읽었는지만 <code>__consumer_offsets</code>라는 내부 토픽에 기록한다. 그래서 여러 그룹이 같은 토픽을 각자의 속도로 읽을 수 있고, 오프셋을 되돌리면 지난 메시지를 다시 읽을 수 있다.</li>
+<li>메시지는 읽혔는지와 상관없이 보존 정책에 따라 지워진다. 기본은 7일이다.</li>
+</ul>
+<p>이 구조 때문에 Kafka의 순서 보장은 파티션 안에서만 성립한다. 서로 다른 파티션의 메시지 사이에는 순서가 없다. 그리고 병렬성의 단위도 파티션이다. 한 그룹 안에서 파티션 하나는 컨슈머 하나만 읽는다.</p>
+<hr/>
+<h1>실험 환경</h1>
+<p>Strimzi로 컨트롤러 3대, 브로커 3대인 KRaft 클러스터(Kafka 4.1)를 띄웠다. 본문에 영향을 주는 브로커 설정은 아래와 같다. 명령은 브로커와 같은 이미지로 띄운 CLI 파드에서 실행했고, 부트스트랩 주소는 <code>$BS</code>로 줄여 쓴다.</p>
+<pre><code class="language-properties">default.replication.factor=3
+min.insync.replicas=2
+offsets.topic.replication.factor=3
+auto.create.topics.enable=false
+log.retention.check.interval.ms=10000    # 실험용. 기본은 5분마다 보존 기간을 검사한다
+</code></pre>
+<hr/>
+<h1>키와 파티션</h1>
+<p>프로듀서는 메시지마다 파티션을 고른다. 기본 파티셔너의 규칙은 이렇다.</p>
+<ul>
+<li>키가 있으면 키를 murmur2로 해시해서 파티션 수로 나눈 나머지 파티션으로 보낸다. 같은 키는 항상 같은 파티션에 들어가고, 그래서 같은 키끼리는 순서가 지켜진다.</li>
+<li>키가 없으면 한동안 한 파티션에 몰아서 보내다가(배치 하나가 차면) 다른 파티션으로 넘어간다(sticky partitioning). 메시지마다 파티션을 바꾸는 것보다 배치가 크게 만들어져서 효율이 좋다. Kafka 3.3부터는 느린 브로커의 파티션에 덜 보내는 방식(adaptive)이 기본이다.</li>
+</ul>
+<h2>같은 키는 같은 파티션, 순서는 파티션 안에서만</h2>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>파티션 3개인 토픽에 키가 있는 메시지를 넣으면, 같은 키의 메시지는 모두 같은 파티션에 넣은 순서대로 들어간다. 처음부터 읽으면 파티션 사이의 순서는 섞여서 나오지만, 같은 키끼리의 순서는 지켜진다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-keys --partitions 3 --replication-factor 3
+
+printf &#x27;user-1:a1\nuser-2:b1\nuser-3:c1\nuser-1:a2\nuser-2:b2\nuser-1:a3\nuser-4:d1\nuser-5:e1\nuser-3:c2\n&#x27; \
+  | kafka-console-producer.sh --bootstrap-server $BS --topic lab-keys \
+      --property parse.key=true --property key.separator=:
+
+kafka-console-consumer.sh --bootstrap-server $BS --topic lab-keys --from-beginning --timeout-ms 5000 \
+  --property print.partition=true --property print.offset=true --property print.key=true
+</code></pre>
+<p>출력은 <code>Partition:0  Offset:0  user-1  a1</code> 형태다. 컨슈머는 파티션별로 가져온 묶음을 차례로 출력해서, 파티션끼리는 섞여 나온다.</p>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>user-1의 a1, a2, a3</td><td>같은 파티션, 오프셋이 커지는 순서</td><td></td></tr><tr><td>user-2, user-3</td><td>각자 한 파티션 (user-1과 같을 수도 있음)</td><td></td></tr><tr><td>출력 전체의 순서</td><td>넣은 순서와 다름</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>같은 사용자의 이벤트를 순서대로 처리해야 한다면 사용자 ID를 키로 쓴다. 순서가 필요한 단위가 키가 되는 거다. 반대로 키가 너무 적거나 한 키에 메시지가 몰리면, 그 키의 파티션 하나만 바빠지고 나머지는 논다.</li>
+</ul>
+</li>
+</ul>
+<h2>파티션을 늘리면 키의 자리가 바뀐다</h2>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>파티션을 3개에서 6개로 늘린 뒤 같은 키로 보내면, 일부 키는 전과 다른 파티션으로 간다. 나머지 연산의 나누는 수가 바뀌었기 때문이다. 그 키의 예전 메시지는 옛 파티션에, 새 메시지는 새 파티션에 있게 되어, 두 파티션을 각자 읽는 컨슈머 입장에서는 그 키의 순서가 보장되지 않는다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --alter --topic lab-keys --partitions 6
+
+printf &#x27;user-1:a4\nuser-2:b3\nuser-3:c3\nuser-4:d2\nuser-5:e2\n&#x27; \
+  | kafka-console-producer.sh --bootstrap-server $BS --topic lab-keys \
+      --property parse.key=true --property key.separator=:
+
+kafka-console-consumer.sh --bootstrap-server $BS --topic lab-keys --from-beginning --timeout-ms 5000 \
+  --property print.partition=true --property print.key=true | sort -k2
+</code></pre>
+<table><thead><tr><th>키</th><th>늘리기 전 파티션</th><th>늘린 뒤 파티션</th><th>관찰</th></tr></thead><tbody><tr><td>user-1</td><td></td><td></td><td></td></tr><tr><td>user-2</td><td></td><td></td><td></td></tr><tr><td>user-3</td><td></td><td></td><td></td></tr><tr><td>user-4</td><td></td><td></td><td></td></tr><tr><td>user-5</td><td></td><td></td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>Kafka는 파티션을 늘릴 수는 있지만 줄일 수는 없고, 늘리면 키의 배치가 바뀐다. 키 순서가 중요한 토픽이라면 파티션 수를 처음에 넉넉하게 잡는 게 맞다. 이미 늘려야 한다면, 새 토픽을 원하는 파티션 수로 만들고 옮겨가는 편이 안전하다.</li>
+</ul>
+</li>
+</ul>
+<hr/>
+<h1>로그는 세그먼트 파일로 저장된다</h1>
+<p>파티션 하나는 디렉터리 하나이고, 그 안의 로그는 세그먼트라는 파일 여러 개로 나뉜다. 지금 쓰고 있는 세그먼트(active segment)가 <code>segment.bytes</code>(기본 1GB)를 넘거나 <code>segment.ms</code>(기본 7일)가 지나면 새 세그먼트를 연다. 각 세그먼트는 메시지가 들어 있는 <code>.log</code>, 오프셋으로 위치를 찾는 <code>.index</code>, 시각으로 위치를 찾는 <code>.timeindex</code>로 이루어진다. 파일 이름은 그 세그먼트의 첫 오프셋이다.</p>
+<p>보존 정책(<code>retention.ms</code>, <code>retention.bytes</code>)은 메시지 단위가 아니라 세그먼트 단위로 적용된다. 세그먼트 안의 가장 최근 메시지까지 보존 기간이 지나야 그 세그먼트 파일이 통째로 지워진다. 그래서 메시지는 보존 기간보다 조금 더 오래 남을 수 있다.</p>
+<h2>세그먼트가 생기고 지워지는 모습</h2>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li><code>segment.bytes</code>를 최소값인 1MB로 주고 20MB를 넣으면 세그먼트 파일이 20개 정도 생긴다. <code>retention.ms</code>를 1분으로 주면, 1분이 지나고 보존 검사(실험 환경에서 10초마다)가 돌 때 오래된 세그먼트가 <code>.deleted</code>로 이름이 바뀌고, 다시 1분(<code>file.delete.delay.ms</code>) 뒤 실제로 지워진다. 가장 앞의 오프셋(earliest)이 그만큼 앞으로 간다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-seg --partitions 1 --replication-factor 3 \
+  --config segment.bytes=1048576 --config retention.ms=60000
+
+kafka-producer-perf-test.sh --topic lab-seg --num-records 20000 --record-size 1000 --throughput -1 \
+  --producer-props bootstrap.servers=$BS acks=all
+
+# 파티션 0의 리더 브로커(L)에서 파티션 디렉터리를 본다
+kafka-topics.sh --bootstrap-server $BS --describe --topic lab-seg
+ls -la /var/lib/kafka/data-0/kafka-log$L/lab-seg-0/
+kafka-get-offsets.sh --bootstrap-server $BS --topic lab-seg --time -2     # earliest
+kafka-get-offsets.sh --bootstrap-server $BS --topic lab-seg --time -1     # latest
+
+# 세그먼트 하나의 내용
+kafka-dump-log.sh --files 00000000000000000000.log | head -8
+
+# 90초 뒤, 다시 60초 뒤
+ls /var/lib/kafka/data-0/kafka-log$L/lab-seg-0/
+kafka-get-offsets.sh --bootstrap-server $BS --topic lab-seg --time -2
+</code></pre>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td><code>.log</code> 파일 수</td><td>20개 근처</td><td></td></tr><tr><td>파일 이름</td><td>각 세그먼트의 첫 오프셋 (20자리)</td><td></td></tr><tr><td>dump-log의 내용</td><td><code>baseOffset</code>, <code>lastOffset</code>, <code>count</code> 등 배치 단위 정보</td><td></td></tr><tr><td>90초 뒤</td><td>일부가 <code>.deleted</code>로 바뀜</td><td></td></tr><tr><td>150초 뒤</td><td>오래된 세그먼트가 사라짐</td><td></td></tr><tr><td>earliest 오프셋</td><td>0에서 크게 증가 (모든 메시지가 보존 기간을 넘었으면 latest와 같아질 수도 있다)</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>dump-log를 보면 Kafka가 메시지를 하나씩이 아니라 배치 단위로 저장한다는 게 보인다. 프로듀서가 보낸 배치가 그대로 디스크에 쓰이고, 컨슈머에게도 그대로 전달된다. 브로커가 메시지를 풀었다 다시 묶지 않는 이 구조가 Kafka가 빠른 이유 중 하나다. 그리고 지우는 단위가 세그먼트라서, 지울 때 메시지마다 무언가를 할 필요 없이 파일을 지우면 된다.</li>
+</ul>
+</li>
+</ul>
+<h2>컴팩션: 키마다 마지막 값만 남기기</h2>
+<p><code>cleanup.policy=compact</code>인 토픽은 시간으로 지우는 대신, 키마다 가장 마지막 메시지만 남기고 앞의 것을 지운다. 값이 <code>null</code>인 메시지(tombstone)는 그 키를 지우라는 뜻이고, <code>delete.retention.ms</code>가 지나면 tombstone 자체도 지워진다. 설정이나 상태의 최신 값을 보관하는 용도로 쓴다. Kafka의 <code>__consumer_offsets</code>가 이 방식이다.</p>
+<p>컴팩션은 지금 쓰고 있는 세그먼트에는 적용되지 않는다. 세그먼트가 닫혀야 정리 대상이 된다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>키 세 개를 각각 다섯 번씩 갱신하고 그중 하나는 tombstone으로 지운 뒤, 세그먼트가 닫히고 정리가 돌면 처음부터 읽었을 때 키마다 마지막 값만 남는다. 오프셋은 이어지지 않고 중간이 비어 있다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-compact --partitions 1 --replication-factor 3 \
+  --config cleanup.policy=compact --config segment.ms=10000 \
+  --config min.cleanable.dirty.ratio=0.01 --config delete.retention.ms=10000
+
+{ for v in 1 2 3 4 5; do printf &quot;k1:k1-v$v\nk2:k2-v$v\nk3:k3-v$v\n&quot;; done; printf &#x27;k3:NULL\n&#x27;; } \
+  | kafka-console-producer.sh --bootstrap-server $BS --topic lab-compact \
+      --property parse.key=true --property key.separator=: --property null.marker=NULL
+
+sleep 15
+printf &#x27;trigger:x\n&#x27; | kafka-console-producer.sh --bootstrap-server $BS --topic lab-compact \
+  --property parse.key=true --property key.separator=:      # 새 메시지가 들어오면서 세그먼트가 닫힌다
+sleep 45
+
+kafka-console-consumer.sh --bootstrap-server $BS --topic lab-compact --from-beginning --timeout-ms 5000 \
+  --property print.offset=true --property print.key=true
+</code></pre>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>k1</td><td>k1-v5 한 건만</td><td></td></tr><tr><td>k2</td><td>k2-v5 한 건만</td><td></td></tr><tr><td>k3</td><td>tombstone(<code>null</code>) 한 건, 또는 이미 사라짐</td><td></td></tr><tr><td>오프셋</td><td>중간이 비어 있음</td><td></td></tr><tr><td>trigger</td><td>남아 있음 (활성 세그먼트)</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>컴팩션은 언제 돌지 정확히 정해져 있지 않다. 세그먼트가 닫혀야 하고, 정리할 비율(<code>min.cleanable.dirty.ratio</code>)을 넘어야 하고, 정리 스레드가 돌아야 한다. 그래서 컴팩트 토픽을 읽는 컨슈머는 같은 키의 옛 값을 볼 수 있다는 전제로 짜야 한다. 키마다 마지막 값만 쓰면 결과가 같도록 만드는 거다.</li>
+</ul>
+</li>
+</ul>
+<hr/>
+<h1>프로듀서는 모아서 보낸다</h1>
+<p>프로듀서의 <code>send()</code>는 메시지를 바로 보내지 않는다. 파티션별 버퍼에 쌓아두고, 배치가 <code>batch.size</code>(기본 16KB)만큼 차거나 <code>linger.ms</code>가 지나면 보낸다. <code>linger.ms</code>의 기본값은 Kafka 3.x까지 0이었고 4.0부터 5ms로 바뀌었다. Spring Boot 3.5까지는 3.x 클라이언트라 0이고, Kafka 4.1 클라이언트를 쓰는 Spring Boot 4.0부터 5ms다. 업그레이드 뒤 지연이 몇 ms 늘었다면 이 값부터 확인하자. 조금 기다려서 더 큰 배치를 만드는 쪽이 대부분의 경우 처리량과 지연 모두에 낫다는 판단이다. 배치 단위로 압축(<code>compression.type</code>)하기 때문에 배치가 클수록 압축도 잘 된다.</p>
+<h2>배치와 압축</h2>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>같은 50만 건을 최대 속도로 보낼 때, <code>linger.ms=0</code>과 기본 배치보다 <code>linger.ms=20</code>, <code>batch.size=128KB</code>가 더 높은 처리량을 낸다. 거기에 lz4 압축을 더하면 디스크에 저장되는 크기가 크게 준다. 성능 테스트 도구는 영문 대문자로 된 무작위 값을 만들어서, 실제 데이터처럼 어느 정도 압축이 된다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">for t in a b c; do
+  kafka-topics.sh --bootstrap-server $BS --create --topic lab-perf-$t --partitions 3 --replication-factor 3
+done
+
+P=&quot;--num-records 500000 --record-size 200 --throughput -1&quot;
+kafka-producer-perf-test.sh --topic lab-perf-a $P \
+  --producer-props bootstrap.servers=$BS acks=all linger.ms=0 batch.size=16384
+kafka-producer-perf-test.sh --topic lab-perf-b $P \
+  --producer-props bootstrap.servers=$BS acks=all linger.ms=20 batch.size=131072
+kafka-producer-perf-test.sh --topic lab-perf-c $P \
+  --producer-props bootstrap.servers=$BS acks=all linger.ms=20 batch.size=131072 compression.type=lz4
+
+# 토픽별 디스크 크기 (브로커와 파티션별 JSON)
+kafka-log-dirs.sh --bootstrap-server $BS --describe --topic-list lab-perf-a,lab-perf-b,lab-perf-c
+</code></pre>
+<table><thead><tr><th>설정</th><th>예상 처리량</th><th>예상 디스크 크기</th><th>관찰 (records/sec / MB/sec / avg·p99 지연 / 크기)</th></tr></thead><tbody><tr><td>a: linger 0, batch 16KB</td><td>기준</td><td>기준</td><td></td></tr><tr><td>b: linger 20, batch 128KB</td><td>a보다 높음</td><td>a와 비슷</td><td></td></tr><tr><td>c: b + lz4</td><td>b와 비슷하거나 높음</td><td>a의 절반 이하</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>처리량을 최대로 밀어붙이는 테스트에서는 배치가 클수록 요청 수가 줄어서 처리량이 오른다. 반대로 메시지가 드문드문 오는 서비스라면 <code>linger.ms</code>만큼 지연이 그대로 더해진다. 압축은 프로듀서의 CPU를 쓰는 대신 네트워크와 디스크, 그리고 복제 트래픽을 줄인다. 브로커는 배치를 풀지 않고 그대로 저장하기 때문에 압축의 비용은 프로듀서와 컨슈머가 나눠 진다.</li>
+</ul>
+</li>
+</ul>
+<hr/>
+<h1>컨슈머 그룹</h1>
+<p>같은 <code>group.id</code>를 쓰는 컨슈머들은 하나의 그룹이 되어 토픽의 파티션을 나눠 맡는다. 파티션 하나는 그룹 안에서 컨슈머 하나만 맡는다. 그래서 그룹 안의 컨슈머 수가 파티션 수보다 많으면 남는 컨슈머는 아무것도 하지 않는다.</p>
+<p>컨슈머가 들어오거나 나가면 파티션을 다시 나누는 리밸런스가 일어난다. 기존 방식(classic)에서는 그룹 코디네이터 역할의 브로커가 리밸런스를 열고, 컨슈머 중 하나가 할당을 계산한다. 기본 할당 전략은 <code>RangeAssignor</code>이고, <code>CooperativeStickyAssignor</code>를 쓰면 리밸런스 중에도 옮겨지지 않는 파티션은 계속 처리한다. Kafka 4.0부터는 브로커가 직접 할당을 계산하고 조금씩 옮기는 새 프로토콜(KIP-848)이 정식 기능이 됐고, 컨슈머에서 <code>group.protocol=consumer</code>로 고른다.</p>
+<p>컨슈머가 정상적으로 종료하면 그룹을 바로 떠나서 즉시 리밸런스된다. 갑자기 죽으면 <code>session.timeout.ms</code>(기본 45초) 동안 하트비트가 없어야 죽었다고 판단해서, 그동안 그 컨슈머의 파티션은 아무도 읽지 않는다.</p>
+<h2>컨슈머를 늘리고 죽이기</h2>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>파티션 3개짜리 토픽을 같은 그룹의 컨슈머 1~4개로 읽으면, 할당은 3 → 2·1 → 1·1·1 → 1·1·1·0이 된다. 정상 종료(SIGTERM)한 컨슈머의 파티션은 몇 초 안에 다른 컨슈머에게 넘어가고, 강제 종료(SIGKILL)한 컨슈머의 파티션은 45초 가까이 아무도 읽지 않아서 그동안 lag가 쌓인다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-group --partitions 3 --replication-factor 3
+
+# 초당 100건씩 10분 동안 넣는다
+kafka-producer-perf-test.sh --topic lab-group --num-records 60000 --record-size 100 --throughput 100 \
+  --producer-props bootstrap.servers=$BS &amp;
+
+# 컨슈머 c1~c4를 10초 간격으로 하나씩 띄우고, 띄울 때마다 할당을 본다
+kafka-console-consumer.sh --bootstrap-server $BS --topic lab-group --group lab-g &gt; /dev/null &amp;
+kafka-consumer-groups.sh --bootstrap-server $BS --describe --group lab-g --members --verbose
+
+# c2는 정상 종료(SIGTERM), c3는 강제 종료(SIGKILL)
+kill $C2_PID
+kill -9 $C3_PID
+
+# 강제 종료 뒤 10초마다 lag와 할당을 본다
+kafka-consumer-groups.sh --bootstrap-server $BS --describe --group lab-g
+</code></pre>
+<table><thead><tr><th>단계</th><th>예상 할당</th><th>관찰</th></tr></thead><tbody><tr><td>컨슈머 1개</td><td>3</td><td></td></tr><tr><td>2개</td><td>2, 1</td><td></td></tr><tr><td>3개</td><td>1, 1, 1</td><td></td></tr><tr><td>4개</td><td>1, 1, 1, 0</td><td></td></tr><tr><td>c2 정상 종료 직후</td><td>남은 셋이 하나씩 (몇 초 안에)</td><td></td></tr><tr><td>c3 강제 종료 직후</td><td>c3가 아직 멤버로 보이고, 그 파티션의 LAG가 증가</td><td></td></tr><tr><td>c3 강제 종료 45초 뒤</td><td>c3가 빠지고 남은 컨슈머가 이어받음, LAG 감소</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>컨슈머를 아무리 늘려도 파티션 수 이상으로는 병렬성이 늘지 않는다. 파티션 수는 앞으로 필요한 최대 컨슈머 수를 기준으로 잡는다. 그리고 컨슈머가 갑자기 죽었을 때 처리가 멈추는 시간은 <code>session.timeout.ms</code>가 정한다. 짧게 줄이면 장애 감지는 빨라지지만, GC 정지나 네트워크 지연 같은 일시적인 멈춤도 장애로 보고 불필요한 리밸런스가 잦아진다. 쿠버네티스에서 컨슈머 파드가 정상 종료할 때 그룹을 바로 떠나도록, 애플리케이션이 SIGTERM을 받으면 컨슈머를 <code>close()</code>하게 만드는 게 중요한 이유다.</li>
+</ul>
+</li>
+</ul>
+<p>처리 시간이 긴 컨슈머라면 <code>max.poll.interval.ms</code>(기본 5분)도 봐야 한다. <code>poll()</code>을 이 시간 안에 다시 부르지 않으면, 하트비트가 살아 있어도 그 컨슈머를 그룹에서 빼버린다. 한 번에 가져오는 양(<code>max.poll.records</code>, 기본 500)을 줄이거나 처리를 빠르게 해서 이 시간 안에 들어오게 한다.</p>
+<hr/>
+<h1>복제</h1>
+<p>파티션마다 복제본(replica)이 <code>replication.factor</code> 개수만큼 여러 브로커에 있다. 그중 하나가 리더로 읽기와 쓰기를 받고, 나머지 팔로워는 리더에게서 데이터를 가져가서 따라간다. 리더를 충분히 따라오고 있는 복제본들의 집합을 ISR(In-Sync Replicas)이라고 부른다. 팔로워가 <code>replica.lag.time.max.ms</code>(기본 30초) 동안 리더를 따라잡지 못하면 ISR에서 빠진다.</p>
+<ul>
+<li>컨슈머는 ISR의 모든 복제본에 저장된 위치(high watermark)까지만 읽을 수 있다. 리더에만 있는 메시지는 리더가 죽으면 사라질 수 있어서 아직 보여주지 않는다.</li>
+<li>리더가 죽으면 ISR 안의 복제본 중에서 새 리더를 뽑는다. ISR 밖의 복제본을 리더로 뽑는 건(unclean leader election) 데이터 유실을 감수하는 선택이라 기본으로 꺼져 있다.</li>
+<li><code>acks=all</code>로 보내면 ISR의 모든 복제본이 받았을 때 성공 응답을 받는다. <code>min.insync.replicas</code>는 ISR이 최소 몇 개는 있어야 이 쓰기를 받아줄지를 정한다. 이 실험 환경처럼 복제본 3개에 <code>min.insync.replicas=2</code>면 브로커 하나가 죽어도 쓰기가 계속된다.</li>
+</ul>
+<h2>브로커 하나가 내려갔다 돌아오면</h2>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>브로커 하나를 재시작하면, 그 브로커가 리더였던 파티션의 리더가 다른 브로커로 옮겨가고 ISR에서 그 브로커가 빠진다. 돌아오면 따라잡은 뒤 ISR에 다시 들어온다. 리더는 자동으로 원래 자리(preferred leader)로 돌아가는데, 기본 5분 간격으로 검사해서 조금 걸린다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --describe --topic lab-keys
+
+# 브로커 11을 재시작하고 5초 뒤
+kafka-topics.sh --bootstrap-server $BS --describe --topic lab-keys
+kafka-topics.sh --bootstrap-server $BS --describe --under-replicated-partitions
+
+# 브로커 11이 돌아오고 30초 뒤
+kafka-topics.sh --bootstrap-server $BS --describe --topic lab-keys
+</code></pre>
+<table><thead><tr><th>시점</th><th>예상 Leader / Isr</th><th>관찰</th></tr></thead><tbody><tr><td>재시작 전</td><td>리더가 10, 11, 12에 나뉘어 있음, Isr 3개</td><td></td></tr><tr><td>재시작 직후</td><td>11이 리더였던 파티션의 리더가 바뀜, Isr에서 11이 빠짐</td><td></td></tr><tr><td>돌아온 뒤</td><td>Isr에 11이 다시 들어옴</td><td></td></tr></tbody></table>
+<p>복제가 어떻게 메시지 유실과 이어지는지, <code>acks</code>와 <code>min.insync.replicas</code>를 바꿨을 때 실제로 데이터가 사라지는지는 [메시지 전달 보장] 글에서 실험한다.</p>
+<hr/>
+<h1>정리</h1>
+<table><thead><tr><th>개념</th><th>핵심</th><th>운영에서 기억할 것</th></tr></thead><tbody><tr><td>파티션</td><td>순서와 병렬성의 단위</td><td>순서가 필요한 단위를 키로. 파티션은 늘리면 키 배치가 바뀌고 줄일 수 없다</td></tr><tr><td>오프셋</td><td>그룹마다 따로 기록하는 읽은 위치</td><td>되돌려서 다시 읽을 수 있다</td></tr><tr><td>세그먼트</td><td>보존과 삭제의 단위</td><td>보존 기간보다 조금 더 남는다</td></tr><tr><td>컴팩션</td><td>키마다 마지막 값만</td><td>언제 정리될지 정해져 있지 않다</td></tr><tr><td>배치</td><td>프로듀서가 모아서 보내는 단위</td><td><code>linger.ms</code> 기본값이 4.0부터 5ms</td></tr><tr><td>컨슈머 그룹</td><td>파티션 하나에 컨슈머 하나</td><td>컨슈머 수는 파티션 수까지만 의미 있다</td></tr><tr><td>ISR</td><td>리더를 따라오는 복제본</td><td><code>acks=all</code> + <code>min.insync.replicas</code>로 유실을 막는다</td></tr></tbody></table>
+<ul>
+<li>Kafka는 큐가 아니라 로그다. 읽어도 지워지지 않고, 보존 정책에 따라 세그먼트 단위로 지워진다.</li>
+<li>순서는 파티션 안에서만 지켜진다. 같은 키는 같은 파티션에 들어간다.</li>
+<li>파티션 수는 처음에 넉넉하게 잡는다. 늘리면 키의 배치가 바뀐다.</li>
+<li>컴팩트 토픽은 키마다 마지막 값만 남기지만, 옛 값이 보일 수 있다는 전제로 읽는다.</li>
+<li>프로듀서는 배치로 보내고, 배치가 크면 처리량과 압축 효율이 오른다.</li>
+<li>컨슈머가 갑자기 죽으면 <code>session.timeout.ms</code> 동안 그 파티션은 멈춘다. 정상 종료할 때는 반드시 <code>close()</code>한다.</li>
+</ul>
+<p>세그먼트 실험에서 dump-log로 세그먼트 파일을 열어보고 나서야, 프로듀서가 보낸 배치가 디스크에 그대로 쓰이고 컨슈머에게 그대로 전달된다는 게 실감이 났다. 그 위에서 순서, 보존, 복제, 컨슈머 그룹이 다 같은 로그를 다른 방향에서 본 것뿐이었다. Kafka의 설정이 많아 보여도, 결국 이 로그를 어떻게 나누고 얼마나 남기고 누가 어디까지 읽었는지를 정하는 값들인 것 같다.</p>
+<hr/>
+<h1>참고</h1>
+<ul>
+<li><a href="https://kafka.apache.org/documentation/#design">Apache Kafka Documentation, Design</a></li>
+<li><a href="https://kafka.apache.org/documentation/#topicconfigs">Apache Kafka Documentation, Topic Configs</a></li>
+<li><a href="https://kafka.apache.org/documentation/#producerconfigs">Apache Kafka Documentation, Producer Configs</a></li>
+<li><a href="https://kafka.apache.org/documentation/#consumerconfigs">Apache Kafka Documentation, Consumer Configs</a></li>
+<li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-480%3A+Sticky+Partitioner">KIP-480: Sticky Partitioner</a></li>
+<li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-794%3A+Strictly+Uniform+Sticky+Partitioner">KIP-794: Strictly Uniform Sticky Partitioner</a></li>
+<li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol">KIP-848: The Next Generation of the Consumer Rebalance Protocol</a></li>
+<li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-1030%3A+Change+constraints+and+default+values+for+various+configurations">KIP-1030: Change constraints and default values for various configurations</a></li>
+<li><a href="https://strimzi.io/docs/operators/latest/deploying#assembly-node-pools-str">Strimzi Documentation, Configuring node pools</a></li>
+</ul></article></div></div>
+  </body>
+</html>
