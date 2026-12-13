@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>MongoDB 트랜잭션과 replica set | Record, Then Build</title>
+    <meta name="description" content="Intro MongoDB로 개발하다가 여러 문서를 한 번에 바꿔야 해서 @Transactional을 붙였더니 이런 에러가 났다." />
+    <meta property="og:title" content="MongoDB 트랜잭션과 replica set | Record, Then Build" />
+    <meta property="og:description" content="Intro MongoDB로 개발하다가 여러 문서를 한 번에 바꿔야 해서 @Transactional을 붙였더니 이런 에러가 났다." />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://junseokhub.github.io/blog/post/MongoDB-%ED%8A%B8%EB%9E%9C%EC%9E%AD%EC%85%98%EA%B3%BC-replica-set/" />
+    <meta property="og:image" content="https://junseokhub.github.io/blog/images/mongodb.png" />
+    <link rel="canonical" href="https://junseokhub.github.io/blog/post/MongoDB-%ED%8A%B8%EB%9E%9C%EC%9E%AD%EC%85%98%EA%B3%BC-replica-set/" />
+    <style>
+      /* 프리렌더된 정적 콘텐츠는 크롤러용 — 사용자에겐 숨겨 FOUC 방지 */
+      #root > .prerender-content { display: none; }
+    </style>
+    <script>
+      // GitHub Pages SPA 라우팅 복원
+      (function() {
+        var p = window.location.search.match(/p=([^&]*)/);
+        if (p) {
+          window.history.replaceState(null, null,
+            decodeURIComponent(p[1]) +
+            (window.location.search.match(/q=([^&]*)/) ? '?' + decodeURIComponent(window.location.search.match(/q=([^&]*)/)[1]) : '') +
+            window.location.hash
+          );
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-Bckkxi67.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BWZwmn4b.css">
+  </head>
+  <body>
+    <div id="root"><div class="prerender-content"><article><h1>MongoDB 트랜잭션과 replica set</h1><p>Database/NoSQL · 2026-12-13</p><h1>Intro</h1>
+<p>MongoDB로 개발하다가 여러 문서를 한 번에 바꿔야 해서 <code>@Transactional</code>을 붙였더니 이런 에러가 났다.</p>
+<pre><code class="language-text">Transaction numbers are only allowed on a replica set member or mongos
+</code></pre>
+<p>MongoDB를 서버 하나(standalone)로 띄워놓으면 트랜잭션을 쓸 수 없다. 해결 방법만 보면 간단한 것 같다. 서버를 replica set으로 띄우면 된다. 멤버가 하나뿐인 replica set이라도 트랜잭션은 동작한다. 그런데 왜 트랜잭션이 복제와 묶여 있는지, 멤버 하나짜리 replica set은 무엇을 보장하고 무엇을 보장하지 않는지, 멤버가 셋이 되면 쓰기의 성공이라는 말이 어떻게 달라지는지는 따로 알아야 하는 것 같다.</p>
+<p>이번엔 쿠버네티스 위에서 standalone, 멤버 하나짜리 replica set, 멤버 셋짜리 replica set을 차례로 띄워서 트랜잭션이 어디서 되고 안 되는지 확인하고, 트랜잭션끼리 충돌할 때의 동작, primary 장애 때의 동작, 그리고 <code>w: 1</code>로 성공 응답을 받은 쓰기가 사라지는 rollback을 직접 일으켜본다. 마지막으로 Spring Data MongoDB에서 트랜잭션을 쓰는 방법을 정리한다. 각 실험은 가설, 절차, 관찰, 결과 순서로 정리했고, 결과 표의 관찰 칸은 직접 돌려서 채우도록 비워뒀다.</p>
+<hr/>
+<h1>왜 트랜잭션에 replica set이 필요한가</h1>
+<p>MongoDB의 replica set은 primary 하나와 secondary 여러 개로 이루어진다. 쓰기는 primary가 받고, primary는 모든 변경을 oplog라는 특별한 컬렉션에 순서대로 남긴다. secondary는 이 oplog를 가져가서 똑같이 실행한다.</p>
+<p>트랜잭션과 retryable write는 이 복제 레이어 위에 만들어져 있다. 클라이언트 세션마다 트랜잭션 번호(txnNumber)를 붙이고, 이 번호와 트랜잭션의 결과가 oplog에 함께 기록된다. 그래서 primary가 바뀌어도 새 primary가 그 트랜잭션이 커밋됐는지를 알 수 있고, 같은 요청이 다시 와도 두 번 실행하지 않는다. standalone 서버에는 oplog가 없으니 트랜잭션 번호를 받을 수 없다. 위의 에러 메시지가 정확히 그 말이다.</p>
+<table><thead><tr><th>구성</th><th>트랜잭션</th><th>retryable write</th><th>change stream</th><th>장애 시 자동 전환</th></tr></thead><tbody><tr><td>standalone</td><td>불가</td><td>불가</td><td>불가</td><td>없음</td></tr><tr><td>replica set, 멤버 1개</td><td>가능</td><td>가능</td><td>가능</td><td>없음</td></tr><tr><td>replica set, 멤버 3개</td><td>가능</td><td>가능</td><td>가능</td><td>있음</td></tr></tbody></table>
+<p>멤버 하나짜리 replica set은 트랜잭션과 change stream을 쓰기 위한 최소 구성이다. Testcontainers의 <code>MongoDBContainer</code>가 기본으로 멤버 하나짜리 replica set을 띄우는 것도 같은 이유다. 다만 복제할 대상이 없으니 장애 대응은 standalone과 다를 게 없다. 서버가 죽으면 그대로 멈춘다.</p>
+<h2>단일 문서는 트랜잭션 없이도 원자적이다</h2>
+<p>MongoDB에서 문서 하나에 대한 쓰기는 문서 안의 여러 필드와 배열을 한꺼번에 바꾸더라도 원자적이다. 그래서 MongoDB의 데이터 모델링은 같이 바뀌어야 하는 데이터를 문서 하나에 넣는 쪽으로 기운다. 프로필과 설정, 게시글과 그 글의 태그처럼 늘 같이 읽고 쓰는 데이터를 한 문서에 담으면 트랜잭션이 필요 없다.</p>
+<p>트랜잭션은 그렇게 묶을 수 없는 경우를 위한 도구다. 서로 다른 문서나 컬렉션을 한 번에 바꿔야 하는 경우다. 공식 문서도 트랜잭션은 성능 비용이 있으니 데이터 모델로 해결할 수 있는지 먼저 보라고 권한다.</p>
+<hr/>
+<h1>실험 환경</h1>
+<p>MongoDB 8.0으로 세 가지 구성을 띄웠다. 실험이라 인증은 껐다. 운영에서는 멤버 간 인증(keyFile이나 x509)과 사용자 인증이 필수다.</p>
+<ul>
+<li><code>mongo-standalone</code>, 아무 옵션 없이 띄운 서버</li>
+<li><code>mongo-single</code>, 멤버 하나짜리 replica set (<code>--replSet single</code>)</li>
+<li><code>mongo-0~2</code>, 멤버 셋짜리 replica set (<code>--replSet rs0</code>, StatefulSet)</li>
+</ul>
+<p>rollback 실험에서는 mongod를 <code>kill -STOP</code>으로 멈춰서 네트워크 분리를 흉내낸다. 컨테이너 안에서 mongod가 PID 1이면 리눅스가 SIGSTOP을 무시하기 때문에, 멤버 셋짜리 파드에는 <code>shareProcessNamespace: true</code>를 줘서 mongod를 일반 프로세스로 만들었다.</p>
+<p>멤버 하나짜리는 <code>rs.initiate({ _id: &quot;single&quot;, members: [{ _id: 0, host: &quot;localhost:27017&quot; }] })</code>로, 멤버 셋짜리는 <code>mongo-0~2.mongo:27017</code>을 멤버로 초기화했다. 이후 <code>$RS</code>는 <code>mongodb://mongo-0.mongo:27017,mongo-1.mongo:27017,mongo-2.mongo:27017/lab?replicaSet=rs0</code>이다. 스크립트는 모두 mongosh로 해당 서버에 붙어서 실행한다.</p>
+<hr/>
+<h1>standalone에서는 트랜잭션을 시작할 수 없다</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>standalone 서버에서 세션을 열고 트랜잭션 안에서 쓰면 <code>IllegalOperation</code> 에러가 난다. 트랜잭션이 아닌 단일 쓰기는 문제없다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>같은 스크립트를 standalone과 멤버 하나짜리 replica set에 각각 실행한다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-javascript">db.items.insertOne({ name: &quot;plain&quot; });   // 트랜잭션 없는 insert
+
+const s = db.getMongo().startSession();
+const c = s.getDatabase(&quot;lab&quot;).items;
+s.startTransaction();
+try {
+  c.insertOne({ name: &quot;a&quot; });
+  c.insertOne({ name: &quot;b&quot; });
+  s.commitTransaction();
+  print(&quot;committed:&quot;, db.getSiblingDB(&quot;lab&quot;).items.countDocuments());
+} catch (e) {
+  print(&quot;error:&quot;, e.codeName, &quot;-&quot;, e.message);
+  try { s.abortTransaction(); } catch (_) {}
+}
+</code></pre>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>트랜잭션 없는 insert</td><td>성공</td><td></td></tr><tr><td>트랜잭션 안의 insert</td><td><code>IllegalOperation</code> - Transaction numbers are only allowed on a replica set member or mongos</td><td></td></tr></tbody></table>
+<hr/>
+<h1>멤버 하나짜리 replica set에서는 된다</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>같은 스크립트가 멤버 하나짜리 replica set에서는 성공한다. 이 서버도 oplog를 가지고 있고 스스로 primary다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li><code>mongodb://&lt;mongo-single&gt;:27017/lab?directConnection=true</code>로 붙어서 위 스크립트를 실행하고, 멤버 상태와 oplog를 본다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-javascript">print(rs.status().members.length, &quot;member,&quot;, rs.status().members[0].stateStr);
+print(&quot;oplog entries:&quot;, db.getSiblingDB(&quot;local&quot;).oplog.rs.countDocuments());
+</code></pre>
+<p><code>directConnection=true</code>는 replica set의 멤버 목록을 따라가지 않고 이 주소에만 붙으라는 뜻이다. 이 replica set은 멤버 주소를 <code>localhost</code>로 등록해서, 파드 밖에서는 멤버 목록의 주소로 찾아갈 수 없기 때문이다.</p>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>트랜잭션</td><td>committed: 2</td><td></td></tr><tr><td>멤버 수 / 상태</td><td>1 member, PRIMARY</td><td></td></tr><tr><td>oplog</td><td>항목이 있음</td><td></td></tr></tbody></table>
+<p>이 구성은 개발 환경이나 테스트에서 트랜잭션을 쓰기 위한 최소 구성으로 좋다. 운영에서 멤버 하나로 쓰는 건, 트랜잭션은 쓰되 고가용성은 포기한다는 뜻이다.</p>
+<hr/>
+<h1>트랜잭션끼리 같은 문서를 건드리면</h1>
+<p>관계형 DB에서는 두 트랜잭션이 같은 행을 수정하면 뒤에 온 쪽이 락을 기다린다. MongoDB의 트랜잭션은 락을 아주 짧게(기본 5ms)만 기다리고, 다른 트랜잭션이 이미 수정 중인 문서를 수정하려 하면 기다리지 않고 바로 실패한다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>트랜잭션 A가 문서를 수정한 채로 커밋하지 않은 상태에서, 트랜잭션 B가 같은 문서를 수정하면 B는 즉시 <code>WriteConflict</code>로 실패하고 <code>TransientTransactionError</code> 라벨이 붙는다. 반면 트랜잭션이 아닌 일반 쓰기는 실패하지 않고 A가 끝날 때까지 기다린다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>하나의 mongosh 안에서 세션 두 개를 번갈아 쓴다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-javascript">const lab = db.getSiblingDB(&quot;lab&quot;);
+lab.counters.deleteMany({});
+lab.counters.insertOne({ _id: &quot;c1&quot;, value: 0 });
+
+const a = db.getMongo().startSession();
+const b = db.getMongo().startSession();
+
+a.startTransaction();
+a.getDatabase(&quot;lab&quot;).counters.updateOne({ _id: &quot;c1&quot; }, { $inc: { value: 1 } });   // A가 수정하고 아직 커밋 안 함
+
+b.startTransaction();
+try {
+  b.getDatabase(&quot;lab&quot;).counters.updateOne({ _id: &quot;c1&quot; }, { $inc: { value: 10 } });
+  print(&quot;B: updated (예상과 다름)&quot;);
+} catch (e) {
+  print(&quot;B:&quot;, e.codeName, &quot;labels:&quot;, JSON.stringify(e.errorLabels));
+}
+try { b.abortTransaction(); } catch (_) {}
+
+a.commitTransaction();
+print(&quot;value after A commit:&quot;, lab.counters.findOne({ _id: &quot;c1&quot; }).value);
+</code></pre>
+<ul>
+<li>트랜잭션이 아닌 쓰기가 기다리는 것은 세션 두 개로 확인한다.</li>
+</ul>
+<pre><code class="language-javascript">// [A] 트랜잭션 안에서 수정하고 10초 동안 커밋하지 않는다
+const a = db.getMongo().startSession();
+a.startTransaction();
+a.getDatabase(&quot;lab&quot;).counters.updateOne({ _id: &quot;c1&quot; }, { $inc: { value: 1 } });
+sleep(10000);
+a.commitTransaction();
+
+// [B] A가 수정한 직후에 실행
+const t0 = Date.now();
+db.getSiblingDB(&quot;lab&quot;).counters.updateOne({ _id: &quot;c1&quot; }, { $inc: { value: 100 } });
+print(&quot;plain update done after&quot;, Date.now() - t0, &quot;ms&quot;);
+</code></pre>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>트랜잭션 B의 결과</td><td>WriteConflict, labels: [&quot;TransientTransactionError&quot;]</td><td></td></tr><tr><td>A 커밋 후 value</td><td>1</td><td></td></tr><tr><td>일반 update의 대기 시간</td><td>A가 커밋할 때까지 (10초 가까이)</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>MongoDB 트랜잭션은 충돌하면 기다리지 않고 실패하는 쪽을 택한다. 대신 실패한 트랜잭션에 <code>TransientTransactionError</code> 라벨을 붙여서, 처음부터 다시 실행하면 성공할 수 있는 실패라는 걸 알려준다. 그래서 MongoDB 트랜잭션을 쓰는 코드에는 이 라벨을 보고 트랜잭션 전체를 다시 실행하는 재시도가 반드시 같이 있어야 한다. 드라이버의 <code>withTransaction</code> 콜백 API는 이 재시도를 내장하고 있고, <code>startTransaction</code>/<code>commitTransaction</code>을 직접 부르는 방식은 재시도를 직접 만들어야 한다. 같은 문서를 자주 동시에 수정하는 패턴이라면 트랜잭션보다 <code>$inc</code> 같은 단일 문서 원자 연산이 훨씬 낫다.</li>
+</ul>
+</li>
+</ul>
+<hr/>
+<h1>primary가 죽으면</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>primary 파드를 지우면, 남은 두 멤버가 10초 안팎(<code>electionTimeoutMillis</code> 기본 10초) 안에 새 primary를 뽑는다. 그 사이의 쓰기는 드라이버가 새 primary를 찾을 때까지 기다렸다가 한 번 재시도해서(retryable write) 대부분 성공한다. 기본 write concern인 <code>majority</code>로 성공 응답을 받은 쓰기는 하나도 사라지지 않는다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li><code>$RS</code>로 붙어서 60초 동안 100ms마다 insert하고, 10초쯤 뒤에 primary 파드를 지운다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-javascript">// [A] 1초 넘게 걸린 요청과 실패를 출력한다
+const ticks = db.getSiblingDB(&quot;lab&quot;).ticks;
+const end = Date.now() + 60000;
+let ok = 0, fail = 0;
+while (Date.now() &lt; end) {
+  const t0 = Date.now();
+  try { ticks.insertOne({ n: ok + fail, at: new Date() }); ok++; }
+  catch (e) { fail++; print(new Date().toISOString(), &quot;fail&quot;, e.codeName || e.message); }
+  const dt = Date.now() - t0;
+  if (dt &gt; 1000) print(new Date().toISOString(), &quot;insert took&quot;, dt, &quot;ms&quot;);
+  sleep(100);
+}
+print(&quot;acknowledged:&quot;, ok, &quot;failed:&quot;, fail);
+
+// [B] 끝난 뒤
+print(&quot;stored:&quot;, db.getSiblingDB(&quot;lab&quot;).ticks.countDocuments());
+</code></pre>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>새 primary가 뽑히기까지</td><td>10초 안팎</td><td></td></tr><tr><td>가장 오래 걸린 insert</td><td>선거 시간과 비슷</td><td></td></tr><tr><td>실패한 insert</td><td>0 또는 아주 적음</td><td></td></tr><tr><td>acknowledged와 stored</td><td>같음</td><td></td></tr><tr><td>지운 파드가 돌아온 뒤 상태</td><td>SECONDARY로 합류</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>장애 동안 쓰기가 에러 대신 지연으로 나타난다. 드라이버가 primary를 찾을 때까지 기다리기 때문이다(<code>serverSelectionTimeoutMS</code> 기본 30초). 애플리케이션의 요청 타임아웃이 이보다 짧다면 그쪽이 먼저 터진다. 그래서 선거 시간, 드라이버의 서버 선택 대기, 애플리케이션의 요청 타임아웃을 같이 맞춰봐야 한다.</li>
+</ul>
+</li>
+</ul>
+<hr/>
+<h1><code>w: 1</code>로 성공한 쓰기가 사라지는 rollback</h1>
+<p>MongoDB 5.0부터 기본 write concern은 <code>majority</code>다. 과반수의 멤버가 받아서 기록했을 때 성공을 응답한다. <code>w: 1</code>은 primary 혼자 기록하면 바로 성공을 응답한다. 빠르지만, 그 쓰기가 secondary로 넘어가기 전에 primary가 분리되면 그 쓰기는 다른 멤버에 없다. 나중에 옛 primary가 돌아오면, 다른 멤버에 없는 자기 쓰기를 되돌린다. 이게 rollback이다.</p>
+<p>이 상황을 이렇게 만든다.</p>
+<ol>
+<li>secondary 둘을 멈춘다(SIGSTOP). primary는 혼자 남았지만, 과반수를 잃었다는 걸 알아채고 내려오기까지 10초 정도 걸린다.</li>
+<li>그 사이에 <code>w: 1</code>로 쓴다. primary 혼자 기록하고 성공을 응답한다.</li>
+<li>primary도 멈춘다. 네트워크가 끊긴 것처럼 보이게 하는 거다.</li>
+<li>secondary 둘을 깨운다. 둘은 primary와 연락이 안 되니 자기들끼리 새 primary를 뽑는다. 새 primary에는 2번의 쓰기가 없다.</li>
+<li>옛 primary를 깨운다. 더 높은 term의 primary를 보고 secondary로 내려오면서, 새 primary에 없는 자기 쓰기를 되돌린다.</li>
+</ol>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>2번에서 성공 응답을 받은 문서가 5번 이후 어디에서도 조회되지 않는다. 대신 옛 primary의 <code>&lt;dbPath&gt;/rollback/</code> 아래에 되돌린 문서가 BSON 파일로 남는다. 같은 절차를 <code>w: &quot;majority&quot;</code>로 하면, 2번의 쓰기가 성공 응답을 받지 못하고 타임아웃으로 실패한다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>시작 전에 <code>rb</code> 컬렉션을 비우고 <code>{ phase: &quot;before&quot; }</code>를 넣는다.</li>
+<li>1~2. secondary 둘의 mongod에 <code>kill -STOP</code>을 보내고, 곧바로 primary에 <code>directConnection=true</code>로 붙어서 5초 동안 <code>w: 1</code>로 쓴다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-javascript">let ok = 0; const end = Date.now() + 5000;
+while (Date.now() &lt; end) {
+  try { db.rb.insertOne({ phase: &quot;w1&quot;, n: ok }, { writeConcern: { w: 1 } }); ok++; }
+  catch (e) { print(&quot;fail&quot;, e.codeName); break; }
+}
+print(&quot;w:1 acknowledged:&quot;, ok);
+</code></pre>
+<ul>
+<li>3~4. primary에 <code>kill -STOP</code>, secondary 둘에 <code>kill -CONT</code>를 보낸다. 20초 뒤 새 primary가 뽑히면 <code>$RS</code>로 <code>{ phase: &quot;after-failover&quot; }</code>를 넣는다.</li>
+<li>
+<ol start="5">
+<li>옛 primary에 <code>kill -CONT</code>를 보내고, 20초 뒤 phase별 문서 수와 rollback 파일을 본다.</li>
+</ol>
+</li>
+</ul>
+<pre><code class="language-javascript">const rb = db.getSiblingDB(&quot;lab&quot;).rb;
+[&quot;before&quot;, &quot;w1&quot;, &quot;after-failover&quot;].forEach(p =&gt; print(p, rb.countDocuments({ phase: p })));
+</code></pre>
+<ul>
+<li>옛 primary의 <code>/data/db/rollback/</code> 아래 파일은 <code>bsondump</code>로 열어본다.</li>
+</ul>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td><code>w: 1</code> 성공 응답</td><td>수백~수천 건</td><td></td></tr><tr><td>새 primary 선출 후 phase=w1 문서</td><td>0</td><td></td></tr><tr><td>옛 primary가 돌아온 뒤 phase=w1 문서</td><td>0 (되돌림)</td><td></td></tr><tr><td><code>/data/db/rollback/</code></td><td>컬렉션 UUID 디렉터리와 removed.*.bson</td><td></td></tr><tr><td>before / after-failover</td><td>1 / 1</td><td></td></tr></tbody></table>
+<ul>
+<li>같은 절차를 <code>w: &quot;majority&quot;</code>로 반복한다. 2번의 스크립트만 바꾼다.</li>
+</ul>
+<pre><code class="language-javascript">try {
+  db.rb.insertOne({ phase: &quot;majority&quot; }, { writeConcern: { w: &quot;majority&quot;, wtimeout: 3000 } });
+  print(&quot;majority acknowledged&quot;);
+} catch (e) { print(&quot;majority failed:&quot;, e.codeName || e.message); }
+</code></pre>
+<table><thead><tr><th>항목</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td><code>w: &quot;majority&quot;</code> 결과</td><td>3초 후 write concern 타임아웃 에러</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li><code>w: 1</code>로 받은 성공 응답은 primary 한 대가 받았다는 뜻일 뿐이다. 그 primary가 분리되는 순간, 클라이언트는 성공이라고 알고 있는 데이터가 사라진다. <code>majority</code>는 이 쓰기를 성공이라고 말하지 않는다. 다만 타임아웃 에러가 났다고 해서 그 쓰기가 취소된 건 아니라는 점은 주의해야 한다. primary에는 기록돼 있어서, 나중에 복제되어 남을 수도 있고 rollback으로 사라질 수도 있다. 결과를 모르는 상태라, 다시 시도해도 안전하도록 쓰기를 멱등하게 만들어두는 게 맞다.</li>
+</ul>
+</li>
+</ul>
+<p>primary 장애 실험과 rollback 실험을 합치면, 노드 하나가 죽는 장애는 <code>majority</code>에서 아무것도 잃지 않고, <code>w: 1</code>은 네트워크 분리 한 번에 성공한 쓰기를 잃는다. 기본값이 <code>majority</code>인 데는 이유가 있다. 성능 때문에 <code>w: 1</code>로 낮추는 건, 그 컬렉션의 데이터가 잃어도 되는 데이터일 때만 하는 게 맞는 것 같다.</p>
+<hr/>
+<h1>Spring Data MongoDB에서 트랜잭션 쓰기</h1>
+<p>Spring Boot는 MongoDB용 트랜잭션 매니저를 자동으로 등록하지 않는다. MongoDB만 쓰는 애플리케이션이라면 <code>@Transactional</code>을 붙였을 때 트랜잭션 매니저를 찾지 못한다는 에러가 나서 바로 알 수 있다. 문제는 JPA를 같이 쓰는 애플리케이션이다. <code>@Transactional</code>이 JPA의 트랜잭션 매니저로 실행되면서 MongoDB 쓰기는 트랜잭션 없이 하나씩 실행되고, 에러도 나지 않아서 놓치기 쉽다.</p>
+<pre><code class="language-yaml">spring:
+  data:
+    mongodb:
+      uri: mongodb://mongo-0.mongo:27017,mongo-1.mongo:27017,mongo-2.mongo:27017/lab?replicaSet=rs0
+</code></pre>
+<pre><code class="language-java">@Configuration
+public class MongoTxConfig {
+
+    @Bean
+    MongoTransactionManager transactionManager(MongoDatabaseFactory factory) {
+        return new MongoTransactionManager(factory);
+    }
+}
+</code></pre>
+<p>JPA와 같이 쓰는 애플리케이션이라면 트랜잭션 매니저가 두 개가 되니, 이름을 따로 주고 <code>@Transactional(&quot;mongoTransactionManager&quot;)</code>처럼 골라 쓴다. 두 저장소를 하나의 트랜잭션으로 묶을 수는 없다는 점은 그대로다.</p>
+<pre><code class="language-java">@Service
+public class TransferService {
+
+    private final MongoTemplate mongo;
+
+    public TransferService(MongoTemplate mongo) {
+        this.mongo = mongo;
+    }
+
+    @Transactional
+    public void move(String fromId, String toId, long amount) {
+        UpdateResult taken = mongo.updateFirst(
+                Query.query(Criteria.where(&quot;_id&quot;).is(fromId).and(&quot;balance&quot;).gte(amount)),
+                new Update().inc(&quot;balance&quot;, -amount), &quot;wallets&quot;);
+        if (taken.getModifiedCount() == 0) {
+            throw new IllegalStateException(&quot;잔액 부족&quot;);
+        }
+        mongo.updateFirst(Query.query(Criteria.where(&quot;_id&quot;).is(toId)),
+                new Update().inc(&quot;balance&quot;, amount), &quot;wallets&quot;);
+    }
+}
+</code></pre>
+<p>트랜잭션 충돌 실험에서 본 것처럼, 트랜잭션은 충돌하면 <code>TransientTransactionError</code>로 실패한다. Spring은 이걸 자동으로 재시도해주지 않는다. 트랜잭션 메서드를 바깥에서 감싸서, 이 라벨이 붙은 실패일 때만 트랜잭션 전체를 다시 실행한다.</p>
+<pre><code class="language-java">@Component
+public class MongoTxRetry {
+
+    private static final int MAX_ATTEMPTS = 5;
+
+    public &lt;T&gt; T run(Supplier&lt;T&gt; transactionalCall) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return transactionalCall.get();
+            } catch (RuntimeException e) {
+                if (attempt &gt;= MAX_ATTEMPTS || !hasLabel(e, MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) {
+                    throw e;
+                }
+                sleep(ThreadLocalRandom.current().nextLong(10, 50L * attempt));   // 지터를 섞은 짧은 대기
+            }
+        }
+    }
+
+    private static boolean hasLabel(Throwable e, String label) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof MongoException me &amp;&amp; me.hasErrorLabel(label)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(ie);
+        }
+    }
+}
+</code></pre>
+<pre><code class="language-java">retry.run(() -&gt; { transferService.move(&quot;w1&quot;, &quot;w2&quot;, 100); return null; });
+</code></pre>
+<p>Spring이 MongoDB 예외를 자기 예외로 감싸서 던지기 때문에, 원인 체인을 따라가면서 드라이버의 <code>MongoException</code>을 찾는다. <code>@Transactional</code> 메서드 안에서 재시도하면 이미 실패한 트랜잭션 안에서 다시 시도하는 거라 의미가 없으니, 재시도는 반드시 트랜잭션 바깥에서 한다.</p>
+<p>커밋 단계의 실패에는 <code>UnknownTransactionCommitResult</code> 라벨이 붙을 수 있다. 커밋이 실제로 됐는지 모른다는 뜻이고, 커밋 명령은 드라이버가 알아서 다시 보낸다. 트랜잭션 전체를 다시 실행하면 두 번 반영될 수 있으니, 위 코드처럼 <code>TransientTransactionError</code>일 때만 처음부터 다시 실행한다.</p>
+<p>드라이버를 직접 쓴다면 <code>ClientSession.withTransaction(...)</code>이 이 재시도를 전부 내장하고 있다. 트랜잭션 안의 코드가 짧고 Spring의 선언적 트랜잭션이 꼭 필요하지 않다면 그쪽이 더 단순하다.</p>
+<h2>트랜잭션을 쓸 때 기억할 것</h2>
+<ul>
+<li>트랜잭션은 기본 60초(<code>transactionLifetimeLimitSeconds</code>)를 넘기면 서버가 중단시킨다. 외부 API 호출 같은 느린 작업을 트랜잭션 안에 넣지 않는다.</li>
+<li>커밋하지 않은 트랜잭션의 변경은 WiredTiger 캐시에 남아 있다. 트랜잭션이 너무 크면 캐시 압박으로 write conflict가 나거나, 캐시에 아예 들어가지 못해 <code>TransactionTooLargeForCache</code>로 실패한다. 많은 문서를 바꿔야 한다면 트랜잭션을 작게 나눈다.</li>
+<li>트랜잭션의 write concern은 트랜잭션 단위로 적용된다. 트랜잭션도 <code>w: 1</code>로 커밋하면 rollback 실험처럼 사라질 수 있다.</li>
+</ul>
+<hr/>
+<h1>정리</h1>
+<table><thead><tr><th>구성 / 설정</th><th>보장하는 것</th><th>보장하지 않는 것</th></tr></thead><tbody><tr><td>standalone</td><td>단일 문서 원자성</td><td>트랜잭션, retryable write, change stream, 장애 대응</td></tr><tr><td>멤버 1개 replica set</td><td>위 + 트랜잭션, change stream</td><td>장애 대응</td></tr><tr><td>멤버 3개 replica set + <code>majority</code></td><td>위 + 장애 시 자동 전환, 성공 응답 받은 쓰기의 보존</td><td>선거 동안의 쓰기 가용성</td></tr><tr><td>멤버 3개 replica set + <code>w: 1</code></td><td>빠른 쓰기 응답</td><td>네트워크 분리 시 성공한 쓰기의 보존</td></tr></tbody></table>
+<ul>
+<li>MongoDB 트랜잭션은 oplog를 쓰는 복제 레이어 위에 만들어져서, standalone에서는 쓸 수 없다.</li>
+<li>멤버 하나짜리 replica set으로 트랜잭션은 쓸 수 있지만, 장애 대응은 standalone과 같다.</li>
+<li>단일 문서 쓰기는 원래 원자적이다. 같이 바뀌는 데이터는 한 문서에 담는 게 먼저다.</li>
+<li>트랜잭션은 충돌하면 기다리지 않고 <code>TransientTransactionError</code>로 실패한다. 트랜잭션 바깥에서 전체를 재시도한다.</li>
+<li>primary 장애는 쓰기의 지연으로 나타난다. 선거 시간, 서버 선택 대기, 요청 타임아웃을 같이 맞춘다.</li>
+<li><code>w: 1</code>로 받은 성공 응답은 rollback으로 사라질 수 있다. 기본값인 <code>majority</code>를 유지한다.</li>
+<li>Spring Boot는 <code>MongoTransactionManager</code>를 자동으로 등록하지 않는다.</li>
+</ul>
+<p>rollback 실험에서 성공 응답을 받은 수천 건이 옛 primary가 돌아오는 순간 사라지고 rollback 디렉터리에 BSON 파일로만 남는 걸 보니, write concern을 성능 옵션처럼 다루면 안 되겠다는 생각이 들었다. 그건 성공이라는 응답이 무엇을 뜻하는지를 정하는 설정이다. 트랜잭션도 마찬가지로, 트랜잭션을 썼다는 것보다 그 트랜잭션이 어떤 write concern으로 커밋됐는지가 데이터가 남는지를 정하는 것 같다.</p>
+<hr/>
+<h1>참고</h1>
+<ul>
+<li><a href="https://www.mongodb.com/docs/manual/core/transactions/">MongoDB Manual, Transactions</a></li>
+<li><a href="https://www.mongodb.com/docs/manual/core/transactions-production-consideration/">MongoDB Manual, Production Considerations (Transactions)</a></li>
+<li><a href="https://www.mongodb.com/docs/manual/core/transactions-in-applications/">MongoDB Manual, Drivers API (TransientTransactionError)</a></li>
+<li><a href="https://www.mongodb.com/docs/manual/core/replica-set-rollbacks/">MongoDB Manual, Rollbacks During Replica Set Failover</a></li>
+<li><a href="https://www.mongodb.com/docs/manual/reference/write-concern/">MongoDB Manual, Write Concern</a></li>
+<li><a href="https://www.mongodb.com/docs/manual/core/replica-set-elections/">MongoDB Manual, Replica Set Elections</a></li>
+<li><a href="https://www.mongodb.com/docs/manual/core/retryable-writes/">MongoDB Manual, Retryable Writes</a></li>
+<li><a href="https://docs.spring.io/spring-data/mongodb/reference/mongodb/client-session-transactions.html">Spring Data MongoDB, Transactions</a></li>
+</ul></article></div></div>
+  </body>
+</html>
