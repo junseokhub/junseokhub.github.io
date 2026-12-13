@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>메시지 전달 보장 (at-most-once, at-least-once, exactly-once) | Record, Then Build</title>
+    <meta name="description" content="Intro 메시지 시스템을 쓰다 보면 결국 두 가지 질문으로 돌아온다. 보낸 메시지가 사라질 수 있나, 그리고 같은 메시지가 두 번 처리될 수 있나. 이 두 질문에 대한 답의 조합이 at-most-once(사라질 수는 있지만 두 번은" />
+    <meta property="og:title" content="메시지 전달 보장 (at-most-once, at-least-once, exactly-once) | Record, Then Build" />
+    <meta property="og:description" content="Intro 메시지 시스템을 쓰다 보면 결국 두 가지 질문으로 돌아온다. 보낸 메시지가 사라질 수 있나, 그리고 같은 메시지가 두 번 처리될 수 있나. 이 두 질문에 대한 답의 조합이 at-most-once(사라질 수는 있지만 두 번은" />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://junseokhub.github.io/blog/post/%EB%A9%94%EC%8B%9C%EC%A7%80-%EC%A0%84%EB%8B%AC-%EB%B3%B4%EC%9E%A5-at-most-once-at-least-once-exactly-once/" />
+    <meta property="og:image" content="https://junseokhub.github.io/blog/images/kafka.png" />
+    <link rel="canonical" href="https://junseokhub.github.io/blog/post/%EB%A9%94%EC%8B%9C%EC%A7%80-%EC%A0%84%EB%8B%AC-%EB%B3%B4%EC%9E%A5-at-most-once-at-least-once-exactly-once/" />
+    <style>
+      /* 프리렌더된 정적 콘텐츠는 크롤러용 — 사용자에겐 숨겨 FOUC 방지 */
+      #root > .prerender-content { display: none; }
+    </style>
+    <script>
+      // GitHub Pages SPA 라우팅 복원
+      (function() {
+        var p = window.location.search.match(/p=([^&]*)/);
+        if (p) {
+          window.history.replaceState(null, null,
+            decodeURIComponent(p[1]) +
+            (window.location.search.match(/q=([^&]*)/) ? '?' + decodeURIComponent(window.location.search.match(/q=([^&]*)/)[1]) : '') +
+            window.location.hash
+          );
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-B3rZqkNU.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BWZwmn4b.css">
+  </head>
+  <body>
+    <div id="root"><div class="prerender-content"><article><h1>메시지 전달 보장 (at-most-once, at-least-once, exactly-once)</h1><p>Architecture · 2026-12-13</p><h1>Intro</h1>
+<p>메시지 시스템을 쓰다 보면 결국 두 가지 질문으로 돌아온다. 보낸 메시지가 사라질 수 있나, 그리고 같은 메시지가 두 번 처리될 수 있나. 이 두 질문에 대한 답의 조합이 at-most-once(사라질 수는 있지만 두 번은 없다), at-least-once(두 번은 있을 수 있지만 사라지지는 않는다), exactly-once(정확히 한 번)다.</p>
+<p>Kafka에서 이 답은 한 곳에서 정해지지 않는다. 프로듀서가 브로커에 쓰는 구간, 브로커가 복제하는 구간, 컨슈머가 읽고 처리하고 오프셋을 커밋하는 구간이 각각 따로 보장을 가진다. 그래서 프로듀서를 <code>acks=all</code>로 설정했는데도 메시지가 두 번 처리되고, exactly-once를 켰는데도 DB에는 두 번 들어간다. 어느 구간을 무엇으로 막았는지를 구분하지 않으면, 설정 하나로 전체를 보장했다고 착각하게 되는 것 같다.</p>
+<p>이번엔 쿠버네티스 위의 Strimzi Kafka 클러스터에서 구간마다 일부러 장애를 일으켜본다. 컨슈머를 처리 도중에 죽여서 커밋 시점에 따라 누락과 중복이 어떻게 갈리는지 보고, 프로듀서가 보내는 도중에 리더 브로커를 죽여서 <code>acks</code> 설정에 따라 성공 응답을 받은 메시지가 사라지는지 본다. 마지막으로 트랜잭션으로 읽기, 쓰기, 오프셋 커밋을 하나로 묶었을 때 처리 도중에 죽어도 결과가 정확히 한 번이 되는지 확인한다. 각 실험은 가설, 절차, 관찰, 결과 순서로 정리했고, 결과 표의 관찰 칸은 직접 돌려서 채우도록 비워뒀다.</p>
+<hr/>
+<h1>세 구간</h1>
+<pre><code class="language-text">[프로듀서] ──① 쓰기──&gt; [리더 브로커] ──② 복제──&gt; [팔로워] 
+                                │
+                                └──③ 읽기·처리·오프셋 커밋──&gt; [컨슈머] ──&gt; 외부(DB, API)
+</code></pre>
+<table><thead><tr><th>구간</th><th>사라지는 경우</th><th>두 번 생기는 경우</th><th>막는 방법</th></tr></thead><tbody><tr><td>① 프로듀서 → 브로커</td><td>실패를 무시하거나 재시도를 안 함</td><td>응답을 못 받아 재시도했는데 사실 써졌음</td><td>재시도 + 멱등 프로듀서</td></tr><tr><td>② 복제</td><td>리더만 받은 상태에서 리더가 죽음</td><td>(없음)</td><td><code>acks=all</code> + <code>min.insync.replicas</code></td></tr><tr><td>③ 컨슈머</td><td>처리 전에 오프셋을 커밋하고 죽음</td><td>처리 후 커밋 전에 죽음</td><td>커밋 시점 + 멱등한 처리, 또는 트랜잭션</td></tr></tbody></table>
+<p>Kafka 3.0부터 프로듀서의 기본값이 <code>acks=all</code>, <code>enable.idempotence=true</code>로 바뀌어서 ①과 ②는 기본 설정으로 꽤 많이 막힌다. Spring Boot 2.5 이하는 2.x 클라이언트라 기본값이 <code>acks=1</code>이고 멱등성이 꺼져 있으니, 이 둘을 직접 켠다. ③은 애플리케이션이 정하는 영역이라 기본값으로 해결되지 않는다.</p>
+<h2>멱등 프로듀서</h2>
+<p>프로듀서가 배치를 보냈는데 응답이 오기 전에 연결이 끊기면, 프로듀서는 그 배치가 써졌는지 알 수 없어서 다시 보낸다. 실제로는 써졌다면 같은 메시지가 두 번 들어간다. 멱등 프로듀서는 프로듀서마다 ID(producer ID)를 받고, 파티션마다 배치에 순서 번호(sequence)를 붙여 보낸다. 브로커는 이미 받은 번호의 배치가 다시 오면 쓰지 않고 성공만 돌려준다. 그래서 재시도해도 중복이 생기지 않고, 동시에 보내는 요청이 최대 5개(<code>max.in.flight.requests.per.connection</code>)까지는 재시도로 순서가 뒤바뀌지도 않는다.</p>
+<p>다만 이 보장은 그 프로듀서 인스턴스가 살아 있는 동안만이다. 애플리케이션이 재시작하면 새 producer ID를 받으니, 재시작 전에 보냈는지 모르는 메시지를 재시작 후에 다시 보내면 중복이 된다. 재시작을 넘어서는 중복 방지는 트랜잭션(고정된 <code>transactional.id</code>)이나 받는 쪽의 멱등성이 맡는다.</p>
+<hr/>
+<h1>실험 환경</h1>
+<p>Strimzi로 컨트롤러 3대, 브로커 3대인 KRaft 클러스터(Kafka 4.1)를 띄웠다. 토픽은 모두 복제본 3개이고, 브로커 설정은 <code>min.insync.replicas=2</code>, 트랜잭션 로그도 복제본 3개에 <code>min.isr</code> 2다. 명령은 브로커와 같은 이미지로 띄운 CLI 파드에서 실행했고, 부트스트랩 주소는 <code>$BS</code>로 줄여 쓴다.</p>
+<p>실험 프로그램은 Kafka 클라이언트만 쓰는 Java 파일 하나(<code>DeliveryLab.java</code>)다. 하위 명령은 이렇다.</p>
+<table><thead><tr><th>명령</th><th>하는 일</th></tr></thead><tbody><tr><td><code>fill &lt;topic&gt; &lt;count&gt;</code></td><td>0..count-1을 <code>acks=all</code>로 넣는다</td></tr><tr><td><code>seq-produce &lt;topic&gt; &lt;count&gt; &lt;acks&gt; &lt;idem&gt;</code></td><td>최대한 빨리 넣고, 성공 응답을 받은 값을 파일에 남긴다</td></tr><tr><td><code>seq-verify &lt;topic&gt; &lt;count&gt;</code></td><td>토픽을 처음부터 읽어서 성공 응답과 비교한다</td></tr><tr><td><code>consume &lt;topic&gt; &lt;group&gt; &lt;before|after|auto&gt; &lt;crashAfter&gt;</code></td><td>처리한 값을 파일에 남기고, crashAfter건 처리하면 즉시 죽는다 (0이면 안 죽음)</td></tr><tr><td><code>consume-report &lt;group&gt; &lt;count&gt;</code></td><td>처리 기록의 중복과 누락</td></tr><tr><td><code>eos &lt;in&gt; &lt;out&gt; &lt;group&gt; &lt;crashAfter&gt;</code></td><td>트랜잭션으로 읽고, 쓰고, 오프셋 커밋. crashAfter건 보낸 뒤 커밋 전에 죽는다</td></tr><tr><td><code>eos-report &lt;out&gt; &lt;count&gt;</code></td><td><code>read_committed</code>, <code>read_uncommitted</code>로 각각 읽어서 비교</td></tr></tbody></table>
+<p>핵심은 커밋 위치와 트랜잭션 경계다.</p>
+<pre><code class="language-java">// consume: 커밋 위치만 바뀐다
+ConsumerRecords&lt;String, String&gt; records = consumer.poll(Duration.ofSeconds(1));
+if (mode.equals(&quot;before&quot;)) consumer.commitSync();           // 처리하기 전에 커밋 (at-most-once)
+for (ConsumerRecord&lt;String, String&gt; r : records) {
+    out.write(r.value());                                   // 외부에 남는 처리 결과라고 본다
+    if (++processed == crashAfter) Runtime.getRuntime().halt(1);   // kill -9처럼 아무 정리 없이 죽는다
+}
+if (mode.equals(&quot;after&quot;)) consumer.commitSync();            // 처리한 뒤에 커밋 (at-least-once)
+// auto: poll() 안에서 auto.commit.interval.ms(기본 5초)마다 직전에 받은 오프셋까지 커밋된다
+</code></pre>
+<pre><code class="language-java">// eos: 출력과 입력 오프셋을 같은 트랜잭션으로
+producer.initTransactions();      // 같은 transactional.id로 열려 있던 이전 트랜잭션은 여기서 중단된다
+...
+producer.beginTransaction();
+for (ConsumerRecord&lt;String, String&gt; r : records) {
+    producer.send(new ProducerRecord&lt;&gt;(outTopic, &quot;out-&quot; + r.value()));
+    offsets.put(new TopicPartition(r.topic(), r.partition()), new OffsetAndMetadata(r.offset() + 1));
+}
+producer.sendOffsetsToTransaction(offsets, consumer.groupMetadata());
+producer.commitTransaction();
+</code></pre>
+<p>처리 결과는 <code>processed-&lt;그룹&gt;.log</code> 파일에 한 줄씩 남는다. 이 파일을 Kafka 바깥의 DB라고 생각하면 된다. 컨슈머의 <code>session.timeout.ms</code>는 10초로 줄였다. <code>kill -9</code>처럼 죽은 컨슈머는 세션 타임아웃이 지나야 그룹에서 빠지고, 그동안 같은 그룹으로 새로 띄운 컨슈머는 파티션을 받지 못한다. 기본값 45초면 실험마다 45초를 기다려야 해서 줄였다.</p>
+<hr/>
+<h1>컨슈머의 커밋 시점이 보장을 정한다</h1>
+<p>파티션 1개짜리 토픽에 0~999를 넣고, 컨슈머가 100건씩 가져와서 처리한다. 250건을 처리한 순간(세 번째 묶음의 중간) 컨슈머를 죽이고, 같은 그룹으로 다시 띄워서 끝까지 처리한다. 커밋 방식만 바꿔서 세 번 한다.</p>
+<ul>
+<li>
+<p>before</p>
+<ul>
+<li>묶음을 받자마자 커밋하고 처리한다.</li>
+</ul>
+</li>
+<li>
+<p>after</p>
+<ul>
+<li>묶음을 다 처리한 뒤에 커밋한다.</li>
+</ul>
+</li>
+<li>
+<p>auto</p>
+<ul>
+<li><code>enable.auto.commit=true</code>. <code>poll()</code>을 부를 때 5초(<code>auto.commit.interval.ms</code>)가 지났으면 직전에 받은 위치까지 커밋한다.</li>
+</ul>
+</li>
+<li>
+<p>가설</p>
+<ul>
+<li>before는 세 번째 묶음(200<del>299)을 커밋한 뒤 250건째에서 죽었으니, 다시 띄우면 300부터 읽는다. 250</del>299의 50건이 처리되지 않는다. at-most-once다.</li>
+<li>after는 두 번째 묶음까지(200)만 커밋했으니, 다시 띄우면 200부터 읽는다. 200~249의 50건이 두 번 처리된다. at-least-once다.</li>
+<li>auto는 자동 커밋 타이머(5초)가 컨슈머를 만들 때부터 돈다. 그룹에 합류하는 데 몇 초가 걸리고, 250건 처리는 순식간이라 한 번도 커밋하지 않고 죽었을 가능성이 높다. 그러면 처음부터 다시 읽어서 250건이 두 번 처리된다. 합류가 5초를 넘겼다면 두 번째 <code>poll()</code>에서 100까지 커밋되어 150건이 중복된다. 커밋 시점이 시간으로 정해지니 결과가 실행마다 다르다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-work --partitions 1 --replication-factor 3
+java DeliveryLab.java fill lab-work 1000
+
+for mode in before after auto; do
+  echo &quot;== $mode&quot;
+  java DeliveryLab.java consume lab-work g-$mode $mode 250      # 250건 처리하고 죽는다
+  java DeliveryLab.java consume lab-work g-$mode $mode 0        # 다시 띄워서 끝까지
+  java DeliveryLab.java consume-report g-$mode 1000
+done
+</code></pre>
+<p>처리 기록 파일은 계속 이어서 쓰기 때문에, 다시 해볼 때는 그룹 이름을 바꾸거나 <code>processed-*.log</code>를 지우고 새 그룹으로 한다. 같은 그룹은 이미 커밋된 오프셋이 있어서 처음부터 읽지 않는다.</p>
+<p>두 번째 실행은 바로 메시지를 받지 못하고 10초쯤 멈춰 있다가 시작한다. 앞에서 말한 세션 타임아웃이다.</p>
+<table><thead><tr><th>방식</th><th>예상 중복</th><th>예상 누락</th><th>관찰</th></tr></thead><tbody><tr><td>before</td><td>0</td><td>50 (250~299)</td><td></td></tr><tr><td>after</td><td>50 (200~249)</td><td>0</td><td></td></tr><tr><td>auto</td><td>250 또는 150 (실행마다 다름)</td><td>0</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>오프셋 커밋과 처리는 서로 다른 곳에 일어나는 두 개의 쓰기라서, 둘을 동시에 원자적으로 할 수 없다. 처리를 먼저 하면 중복이, 커밋을 먼저 하면 누락이 생긴다. 대부분의 서비스는 누락보다 중복이 낫기 때문에 after(at-least-once)를 고르고, 중복은 처리하는 쪽을 멱등하게 만들어서 흡수한다. 같은 메시지를 두 번 처리해도 결과가 같도록, 메시지 ID를 키로 처리 기록을 남기거나 upsert로 쓰는 식이다. 더 자세한 방법은 [멱등성] 글에서 다룬다.</li>
+</ul>
+</li>
+</ul>
+<p>auto는 편해 보이지만, 커밋이 처리와 상관없이 시간으로 일어난다는 점이 문제다. <code>poll()</code>이 받은 메시지를 다른 스레드로 넘겨서 비동기로 처리하는 구조라면, 처리가 끝나기 전에 다음 <code>poll()</code>에서 커밋될 수 있어서 누락도 생긴다. Spring Kafka가 기본으로 <code>enable.auto.commit</code>을 끄고, 리스너가 처리를 마친 뒤 컨테이너가 커밋하게 만드는 이유다.</p>
+<hr/>
+<h1>성공 응답을 받은 메시지가 사라지는 경우</h1>
+<p>이번엔 ②의 구간이다. 파티션 1개, 복제본 3개인 토픽에 0~999,999를 최대한 빨리 보내면서, 도중에 리더 브로커의 Kafka 프로세스를 <code>kill -9</code>로 죽인다. 프로그램은 성공 응답을 받은 값만 기록하고, 끝난 뒤 토픽을 처음부터 읽어서 성공 응답을 받았는데 토픽에 없는 값을 센다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li><code>acks=1</code>(리더만 쓰면 성공)이면 리더가 받았지만 팔로워가 아직 가져가지 않은 메시지가 있다. 리더가 죽으면 팔로워 중 하나가 새 리더가 되는데, 그 팔로워에는 이 메시지가 없다. 죽은 리더가 돌아오면 새 리더에 맞춰 자기 로그를 잘라낸다. 성공 응답을 받은 메시지 일부가 사라진다.</li>
+<li><code>acks=all</code> + 멱등 프로듀서면 ISR 전체가 받은 뒤에 성공을 응답하니, 리더가 죽어도 성공한 메시지는 새 리더에 있다. 재시도로 인한 중복도 없다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-seq-1 --partitions 1 --replication-factor 3
+kafka-topics.sh --bootstrap-server $BS --create --topic lab-seq-all --partitions 1 --replication-factor 3
+
+# acks=1, 멱등성 끔. 보내기 시작하고 1초 뒤 리더 브로커의 Kafka 프로세스를 kill -9
+java DeliveryLab.java seq-produce lab-seq-1 1000000 1 false
+java DeliveryLab.java seq-verify lab-seq-1 1000000
+
+# 죽인 브로커가 돌아와서 ISR에 다시 들어온 뒤, acks=all, 멱등성 켬. 같은 방식으로
+java DeliveryLab.java seq-produce lab-seq-all 1000000 all true
+java DeliveryLab.java seq-verify lab-seq-all 1000000
+</code></pre>
+<p>출력의 <code>acked</code> 숫자로 리더를 죽인 시점이 보내는 도중이었는지 확인할 수 있다. 1초 만에 100만 건을 다 보내는 클러스터라면 건수를 늘린다. 죽인 브로커는 컨테이너가 재시작되면서 돌아온다. 두 번째 실험 전에 ISR이 다시 3개가 될 때까지 기다리지 않으면, 브로커 둘이 동시에 빠진 상태가 되어 <code>acks=all</code> 쓰기가 다른 이유로 실패한다.</p>
+<p>리더가 죽으면 프로듀서는 메타데이터를 다시 받아 새 리더로 재시도한다. 그래서 두 설정 모두 실패(<code>failed</code>)는 거의 없을 거다. 차이는 성공 응답을 받은 메시지가 토픽에 남아 있느냐다.</p>
+<table><thead><tr><th>설정</th><th>예상 성공 응답</th><th>예상 lost (성공했는데 없음)</th><th>예상 duplicates</th><th>관찰</th></tr></thead><tbody><tr><td>acks=1, 멱등성 끔</td><td>거의 전부</td><td>0보다 클 가능성이 높음</td><td>있을 수 있음</td><td></td></tr><tr><td>acks=all, 멱등성 켬</td><td>거의 전부 (일부는 재시도 후 성공)</td><td>0</td><td>0</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li><code>acks=1</code>에서 사라지는 건 성공 응답을 받은 메시지다. 프로듀서 입장에서는 보냈고 성공했는데 아무도 읽을 수 없다. 이 유실은 타이밍에 따라 0건일 수도 있어서 한 번 해보고 괜찮았다고 결론 내리기 쉽다. 여러 번 반복하면 확률적으로 나타난다. <code>acks=all</code>도 공짜는 아니다. 가장 느린 ISR 복제본을 기다리니 지연이 늘어난다. 다만 기본값이 <code>acks=all</code>인 이유는, 대부분의 경우 몇 ms의 지연보다 성공한 메시지가 사라지지 않는 게 훨씬 중요하기 때문이다.</li>
+</ul>
+</li>
+</ul>
+<p><code>acks=all</code>만으로는 부족한 경우가 하나 있다. ISR이 리더 하나로 줄어든 상태라면 <code>acks=all</code>도 리더 혼자 쓰고 성공을 응답한다. <code>min.insync.replicas=2</code>는 이때 쓰기를 거부해서, 복제본이 둘 이상일 때만 성공이라고 말하게 한다. 실험 환경은 브로커 설정으로 2를 줬다.</p>
+<hr/>
+<h1>ISR이 모자라면 쓰기를 거부한다</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li><code>min.insync.replicas=3</code>인 토픽에서 브로커 하나가 내려가면 ISR이 2가 되어, <code>acks=all</code> 쓰기는 <code>NotEnoughReplicas</code> 에러로 실패한다. <code>acks=1</code>은 리더 하나로 성공한다. 브로커가 돌아오면 다시 성공한다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-isr --partitions 1 --replication-factor 3 \
+  --config min.insync.replicas=3
+kafka-topics.sh --bootstrap-server $BS --describe --topic lab-isr
+
+# 리더가 아닌 브로커 하나를 내린 직후
+kafka-topics.sh --bootstrap-server $BS --describe --topic lab-isr       # Isr가 2개
+
+echo &quot;with-acks-all&quot; | kafka-console-producer.sh --bootstrap-server $BS --topic lab-isr \
+  --producer-property acks=all --producer-property delivery.timeout.ms=10000 --producer-property request.timeout.ms=5000
+echo &quot;with-acks-1&quot; | kafka-console-producer.sh --bootstrap-server $BS --topic lab-isr \
+  --producer-property acks=1 --producer-property enable.idempotence=false
+
+# 브로커가 돌아와서 ISR이 3개가 되면
+echo &quot;after-recovery&quot; | kafka-console-producer.sh --bootstrap-server $BS --topic lab-isr --producer-property acks=all
+kafka-console-consumer.sh --bootstrap-server $BS --topic lab-isr --from-beginning --timeout-ms 10000
+</code></pre>
+<p>Strimzi가 내린 브로커 파드를 곧바로 다시 만들기 때문에, 브로커가 다시 ISR에 들어오기 전 수십 초 안에 두 쓰기를 해야 한다. 파드를 지우면 브로커는 controlled shutdown으로 리더를 넘기고 ISR에서 빠지니, 지운 직후에는 ISR이 2개다. 늦어서 ISR이 다시 3개가 됐다면 처음부터 다시 한다.</p>
+<table><thead><tr><th>쓰기</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td>acks=all</td><td><code>NOT_ENOUGH_REPLICAS</code> 경고를 찍으며 재시도하다 10초 뒤 <code>TimeoutException</code>으로 실패</td><td></td></tr><tr><td>acks=1</td><td>성공</td><td></td></tr><tr><td>복구 후 acks=all</td><td>성공. 읽으면 with-acks-1, after-recovery 두 건</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li><code>min.insync.replicas</code>를 복제본 수와 같게 두면, 브로커 하나만 내려가도 쓰기가 멈춘다. 롤링 재시작 때마다 쓰기가 멈추는 셈이다. 그래서 복제본 3개에 <code>min.insync.replicas=2</code>가 일반적인 조합이다. 브로커 하나는 잃어도 쓰기가 계속되고, 성공한 메시지는 항상 두 곳 이상에 있다.</li>
+</ul>
+</li>
+</ul>
+<hr/>
+<h1>exactly-once</h1>
+<p>Kafka의 exactly-once는 트랜잭션으로 만든다. 프로듀서에 고정된 <code>transactional.id</code>를 주면, 여러 파티션에 대한 쓰기와 컨슈머의 오프셋 커밋을 하나의 트랜잭션으로 묶을 수 있다. 트랜잭션이 커밋되면 쓰기와 오프셋이 같이 반영되고, 중단되면 같이 없던 일이 된다. 커밋 시점 실험에서 처리와 커밋을 원자적으로 할 수 없었던 문제를, 처리 결과도 Kafka에 쓰는 경우에 한해서 푸는 거다.</p>
+<ul>
+<li>컨슈머는 <code>isolation.level=read_committed</code>로 읽어야 한다. 기본값 <code>read_uncommitted</code>는 중단된 트랜잭션의 메시지도 읽는다.</li>
+<li>같은 <code>transactional.id</code>로 새 프로듀서가 <code>initTransactions()</code>를 부르면, 이전 프로듀서의 epoch는 무효가 되고 그 프로듀서가 열어둔 트랜잭션은 중단된다. 죽은 줄 알았던 옛 인스턴스(zombie)가 살아나서 쓰려고 해도 거부된다.</li>
+<li>트랜잭션이 <code>transaction.timeout.ms</code>(기본 60초) 안에 끝나지 않으면 코디네이터가 중단시킨다.</li>
+</ul>
+<h2>읽고, 쓰고, 오프셋까지 한 트랜잭션으로</h2>
+<p>입력 토픽에서 읽어서 <code>out-&lt;값&gt;</code>으로 바꿔 출력 토픽에 쓰는 처리를 한다. 100건 묶음마다 트랜잭션 하나다. 250건을 보낸 순간, 즉 세 번째 트랜잭션 도중에 죽인다. 죽기 직전에 <code>flush()</code>를 불러서, 보낸 50건은 브로커에 도착해 있지만 커밋은 안 된 상태로 만든다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>다시 띄우면 <code>initTransactions()</code>가 열려 있던 세 번째 트랜잭션을 중단시키고, 커밋된 오프셋 200부터 다시 처리한다. 출력 토픽을 <code>read_committed</code>로 읽으면 0<del>999가 정확히 한 번씩 있다. <code>read_uncommitted</code>로 읽으면 중단된 트랜잭션의 200</del>249가 한 번 더 보인다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+</li>
+</ul>
+<pre><code class="language-bash">kafka-topics.sh --bootstrap-server $BS --create --topic lab-in --partitions 1 --replication-factor 3
+kafka-topics.sh --bootstrap-server $BS --create --topic lab-out --partitions 1 --replication-factor 3
+java DeliveryLab.java fill lab-in 1000
+
+java DeliveryLab.java eos lab-in lab-out g-eos 250        # 250건 보내고 커밋 전에 죽는다
+java DeliveryLab.java eos lab-in lab-out g-eos 0          # 다시 띄워서 끝까지
+java DeliveryLab.java eos-report lab-out 1000
+
+kafka-transactions.sh --bootstrap-server $BS list
+</code></pre>
+<table><thead><tr><th>읽는 방식</th><th>예상 distinct / duplicates / missing</th><th>관찰</th></tr></thead><tbody><tr><td>read_committed</td><td>1,000 / 0 / 0</td><td></td></tr><tr><td>read_uncommitted</td><td>1,000 / 50 (200~249) / 0</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>같은 상황에서 커밋 시점 실험의 after 방식은 50건이 중복됐다. 차이는 출력과 오프셋이 같은 트랜잭션에 들어 있다는 것 하나다. 출력이 중단되면 오프셋도 같이 중단되니, 다시 처리해도 결과에는 한 번만 남는다. 다만 중단된 메시지도 로그에는 남아서 <code>read_uncommitted</code> 컨슈머에게는 보인다. 출력 토픽을 읽는 모든 컨슈머가 <code>read_committed</code>여야 exactly-once가 성립한다.</li>
+</ul>
+</li>
+</ul>
+<h2>exactly-once의 범위</h2>
+<p>이 보장은 Kafka에서 읽어서 Kafka에 쓰는 구간에만 성립한다. 처리 결과를 DB에 쓰거나 외부 API를 부른다면, 그 쓰기는 Kafka 트랜잭션에 들어가지 않는다. 트랜잭션이 중단되고 다시 처리되면 DB에는 두 번 쓰인다. 이 경우의 선택지는 이렇다.</p>
+<ul>
+<li>받는 쪽을 멱등하게
+<ul>
+<li>메시지의 고유 ID나 (토픽, 파티션, 오프셋)을 키로 처리 기록을 남기고, 이미 처리한 건 건너뛴다. 실무에서 가장 흔하다.</li>
+</ul>
+</li>
+<li>오프셋을 DB에 같이 저장
+<ul>
+<li>처리 결과와 오프셋을 같은 DB 트랜잭션으로 쓰고, 시작할 때 DB의 오프셋으로 <code>seek()</code>한다. 컨슈머 그룹의 커밋 대신 DB가 오프셋의 원본이 된다.</li>
+</ul>
+</li>
+<li>결과를 Kafka에 쓰고 DB 반영은 별도로
+<ul>
+<li>트랜잭션으로 Kafka에 결과를 남기고, 그 결과 토픽을 DB로 옮기는 단계를 멱등하게 만든다.</li>
+</ul>
+</li>
+</ul>
+<p>반대 방향, DB에 쓰면서 Kafka로 이벤트를 보내야 하는 경우는 Outbox 패턴으로 푼다. 이것도 결국 Kafka 트랜잭션 바깥의 저장소와 Kafka 사이를 at-least-once로 잇고, 받는 쪽에서 중복을 흡수하는 구조다.</p>
+<h2>Spring Kafka에서</h2>
+<p>Spring Boot에서는 <code>transaction-id-prefix</code>를 주면 <code>KafkaTransactionManager</code>가 자동으로 만들어지고, 리스너 컨테이너가 리스너 실행을 트랜잭션으로 감싼다. 프로듀서의 <code>transactional.id</code>는 이 접두사 뒤에 0, 1, 2처럼 번호를 붙여 만들어지는데, 접두사가 같은 인스턴스가 둘이면 서로의 프로듀서를 펜싱해버린다. Spring Kafka 문서도 여러 인스턴스로 띄울 때는 접두사가 인스턴스마다 유일해야 한다고 적고 있다. 리스너 안에서 <code>KafkaTemplate</code>으로 보낸 메시지와, 컨테이너가 커밋하는 오프셋이 같은 트랜잭션에 들어간다. 트랜잭션 실험을 프레임워크가 대신 해주는 셈이다.</p>
+<pre><code class="language-yaml">spring:
+  kafka:
+    producer:
+      transaction-id-prefix: lab-tx-${HOSTNAME}-   # 인스턴스마다 달라야 한다. 파드 이름을 붙였다
+    consumer:
+      isolation-level: read_committed
+      enable-auto-commit: false
+</code></pre>
+<pre><code class="language-java">@Component
+public class Transformer {
+
+    private final KafkaTemplate&lt;String, String&gt; kafka;
+
+    public Transformer(KafkaTemplate&lt;String, String&gt; kafka) {
+        this.kafka = kafka;
+    }
+
+    @KafkaListener(topics = &quot;lab-in&quot;, groupId = &quot;g-spring&quot;)
+    public void handle(String value) {
+        kafka.send(&quot;lab-out&quot;, &quot;out-&quot; + value);   // 컨테이너가 연 트랜잭션 안에서 보내진다
+        // 여기서 예외가 나면 보낸 메시지와 오프셋 커밋이 같이 중단되고, 이 메시지를 다시 받는다
+    }
+}
+</code></pre>
+<p>트랜잭션 없이 쓰는 일반적인 경우에도 Spring Kafka의 기본 동작은 커밋 시점 실험의 after에 가깝다. 컨테이너가 자동 커밋을 끄고, 기본 <code>AckMode.BATCH</code>로 <code>poll()</code>에서 받은 묶음을 리스너가 다 처리한 뒤에 커밋한다. 처리 중에 계속 실패하는 메시지는 <code>DefaultErrorHandler</code>가 정해진 횟수만큼 재시도한 뒤 건너뛰는데, <code>DeadLetterPublishingRecoverer</code>를 붙이면 건너뛸 메시지를 DLT로 보내서 누락 대신 별도 보관이 된다.</p>
+<hr/>
+<h1>정리</h1>
+<table><thead><tr><th>원하는 것</th><th>프로듀서</th><th>브로커/토픽</th><th>컨슈머</th></tr></thead><tbody><tr><td>at-most-once</td><td><code>acks=0</code> 또는 <code>1</code></td><td></td><td>처리 전에 커밋</td></tr><tr><td>at-least-once</td><td><code>acks=all</code>, 재시도, 멱등성</td><td><code>min.insync.replicas=2</code>, unclean 선출 끔</td><td>처리 후에 커밋</td></tr><tr><td>exactly-once (Kafka → Kafka)</td><td>트랜잭션 (<code>transactional.id</code>)</td><td>위와 같음</td><td><code>read_committed</code>, 오프셋을 트랜잭션으로</td></tr><tr><td>exactly-once 효과 (Kafka → 외부)</td><td>at-least-once와 같음</td><td>위와 같음</td><td>처리 후 커밋 + 멱등한 처리</td></tr></tbody></table>
+<ul>
+<li>전달 보장은 프로듀서, 복제, 컨슈머 세 구간에서 따로 정해진다. 가장 약한 구간이 전체의 보장이다.</li>
+<li>컨슈머에서 처리와 커밋은 원자적으로 할 수 없다. 처리 후 커밋(at-least-once)을 기본으로 하고 중복은 멱등하게 흡수한다.</li>
+<li><code>acks=1</code>은 성공 응답을 받은 메시지를 잃을 수 있다. 기본값인 <code>acks=all</code>과 <code>min.insync.replicas=2</code>를 유지한다.</li>
+<li>멱등 프로듀서는 재시도로 생기는 중복을 막지만, 프로듀서가 재시작하면 그 보장은 끝난다.</li>
+<li>트랜잭션은 Kafka 안의 읽기, 쓰기, 오프셋을 하나로 묶는다. 읽는 쪽이 모두 <code>read_committed</code>여야 한다.</li>
+<li>Kafka 바깥의 쓰기는 Kafka 트랜잭션에 들어가지 않는다. 외부 시스템까지 정확히 한 번은 멱등성으로 만든다.</li>
+</ul>
+<p>커밋 시점 실험에서 커밋하는 줄 하나의 위치를 바꿨을 뿐인데 결과가 50건 누락과 50건 중복으로 갈리는 걸 보고, 전달 보장이 설정이 아니라 코드의 순서라는 걸 실감했다. 그리고 트랜잭션 실험에서 exactly-once가 정말로 동작하는 걸 보면서도, <code>read_uncommitted</code> 쪽에서 같은 50건이 보이는 걸 보니 그 보장이 성립하는 범위가 생각보다 좁다는 것도 같이 보였다. 정확히 한 번은 시스템이 주는 게 아니라, 각 구간의 보장을 이어 붙여서 만드는 것 같다.</p>
+<hr/>
+<h1>참고</h1>
+<ul>
+<li><a href="https://kafka.apache.org/documentation/#semantics">Apache Kafka Documentation, Message Delivery Semantics</a></li>
+<li><a href="https://kafka.apache.org/documentation/#producerconfigs">Apache Kafka Documentation, Producer Configs (acks, enable.idempotence)</a></li>
+<li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging">KIP-98: Exactly Once Delivery and Transactional Messaging</a></li>
+<li><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-679%3A+Producer+will+enable+the+strongest+delivery+guarantee+by+default">KIP-679: Producer will enable the strongest delivery guarantee by default</a></li>
+<li><a href="https://kafka.apache.org/41/javadoc/org/apache/kafka/clients/producer/KafkaProducer.html">KafkaProducer Javadoc (transactions)</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/kafka/transactions.html">Spring for Apache Kafka, Transactions</a></li>
+<li><a href="https://docs.spring.io/spring-kafka/reference/kafka/receiving-messages/message-listener-container.html#committing-offsets">Spring for Apache Kafka, Committing Offsets</a></li>
+</ul></article></div></div>
+  </body>
+</html>

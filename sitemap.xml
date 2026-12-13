@@ -82,6 +82,12 @@
     <priority>0.8</priority>
   </url>
   <url>
+    <loc>https://junseokhub.github.io/blog/post/%EB%A9%94%EC%8B%9C%EC%A7%80-%EC%A0%84%EB%8B%AC-%EB%B3%B4%EC%9E%A5-at-most-once-at-least-once-exactly-once/</loc>
+    <lastmod>2026-12-13</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://junseokhub.github.io/blog/post/Rate-Limiter-%EC%95%8C%EA%B3%A0%EB%A6%AC%EC%A6%98-%EA%B3%A0%EC%A0%95-%EC%B0%BD-%EC%8A%AC%EB%9D%BC%EC%9D%B4%EB%94%A9-%EC%B0%BD-%ED%86%A0%ED%81%B0-%EB%B2%84%ED%82%B7-%EB%A6%AC%ED%82%A4-%EB%B2%84%ED%82%B7/</loc>
     <lastmod>2026-12-07</lastmod>
     <changefreq>monthly</changefreq>
