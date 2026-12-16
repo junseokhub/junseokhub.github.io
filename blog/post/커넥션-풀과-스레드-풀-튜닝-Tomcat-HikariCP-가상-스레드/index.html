@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>커넥션 풀과 스레드 풀 튜닝 (Tomcat, HikariCP, 가상 스레드) | Record, Then Build</title>
+    <meta name="description" content="Intro 트래픽이 몰리면 응답이 느려지고, 로그에 이런 에러가 쌓인다." />
+    <meta property="og:title" content="커넥션 풀과 스레드 풀 튜닝 (Tomcat, HikariCP, 가상 스레드) | Record, Then Build" />
+    <meta property="og:description" content="Intro 트래픽이 몰리면 응답이 느려지고, 로그에 이런 에러가 쌓인다." />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://junseokhub.github.io/blog/post/%EC%BB%A4%EB%84%A5%EC%85%98-%ED%92%80%EA%B3%BC-%EC%8A%A4%EB%A0%88%EB%93%9C-%ED%92%80-%ED%8A%9C%EB%8B%9D-Tomcat-HikariCP-%EA%B0%80%EC%83%81-%EC%8A%A4%EB%A0%88%EB%93%9C/" />
+    <meta property="og:image" content="https://junseokhub.github.io/blog/images/springboot.png" />
+    <link rel="canonical" href="https://junseokhub.github.io/blog/post/%EC%BB%A4%EB%84%A5%EC%85%98-%ED%92%80%EA%B3%BC-%EC%8A%A4%EB%A0%88%EB%93%9C-%ED%92%80-%ED%8A%9C%EB%8B%9D-Tomcat-HikariCP-%EA%B0%80%EC%83%81-%EC%8A%A4%EB%A0%88%EB%93%9C/" />
+    <style>
+      /* 프리렌더된 정적 콘텐츠는 크롤러용 — 사용자에겐 숨겨 FOUC 방지 */
+      #root > .prerender-content { display: none; }
+    </style>
+    <script>
+      // GitHub Pages SPA 라우팅 복원
+      (function() {
+        var p = window.location.search.match(/p=([^&]*)/);
+        if (p) {
+          window.history.replaceState(null, null,
+            decodeURIComponent(p[1]) +
+            (window.location.search.match(/q=([^&]*)/) ? '?' + decodeURIComponent(window.location.search.match(/q=([^&]*)/)[1]) : '') +
+            window.location.hash
+          );
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-wDEaYucz.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BWZwmn4b.css">
+  </head>
+  <body>
+    <div id="root"><div class="prerender-content"><article><h1>커넥션 풀과 스레드 풀 튜닝 (Tomcat, HikariCP, 가상 스레드)</h1><p>Frameworks/Spring · 2026-12-16</p><h1>Intro</h1>
+<p>트래픽이 몰리면 응답이 느려지고, 로그에 이런 에러가 쌓인다.</p>
+<pre><code class="language-text">HikariPool-1 - Connection is not available, request timed out after 30000ms
+</code></pre>
+<p>가장 먼저 떠오르는 대응은 커넥션 풀을 키우는 거다. 10개에서 50개로 늘리면 다섯 배를 처리할 것 같다. 그런데 막상 늘려보면 DB가 느려져서 전체 처리량은 그대로거나 오히려 떨어지고, 파드가 늘어나는 순간 DB의 최대 접속 수를 넘어서 새로운 에러가 난다. 반대로 풀을 키워야 하는 상황도 있는데, 트랜잭션 안에서 외부 API를 부르거나 트랜잭션 안에서 새 트랜잭션을 여는 코드가 있으면 풀 크기와 상관없이 커넥션이 모자란다.</p>
+<p>스레드 풀과 커넥션 풀은 둘 다 동시에 몇 개를 처리할지를 정하는 값이다. 결국 이 값은 감으로 정하는 게 아니라, 요청 하나가 커넥션을 얼마나 오래 쥐고 있는지와 DB가 동시에 몇 개를 소화할 수 있는지로 계산하는 것 같다.</p>
+<p>이번엔 쿠버네티스 위에 MySQL과 Spring Boot 애플리케이션, k6를 띄워서 Tomcat 스레드 풀과 HikariCP 커넥션 풀의 동작을 실험해본다. 풀이 모자랄 때, 풀이 너무 클 때, 트랜잭션 안에서 커넥션을 오래 쥐고 있을 때, 풀 안에서 데드락이 날 때, 그리고 가상 스레드를 켰을 때 무엇이 달라지는지 본다. 각 실험은 가설, 절차, 관찰, 결과 순서로 정리했고, 결과 표의 관찰 칸은 직접 돌려서 채우도록 비워뒀다.</p>
+<hr/>
+<h1>요청 하나가 거치는 두 개의 풀</h1>
+<pre><code class="language-text">요청 ─&gt; [Tomcat 커넥터] ─&gt; [Tomcat 스레드 풀 (기본 최대 200)] ─&gt; [HikariCP 커넥션 풀 (기본 10)] ─&gt; MySQL
+           대기열                     요청을 처리하는 스레드                 DB 커넥션
+</code></pre>
+<ul>
+<li>Tomcat 스레드 풀
+<ul>
+<li>요청 하나를 스레드 하나가 처음부터 끝까지 맡는다. Spring Boot의 기본값은 최대 200개(<code>server.tomcat.threads.max</code>)다. 스레드가 모두 바쁘면 새 요청은 커넥터의 대기열에서 기다린다.</li>
+</ul>
+</li>
+<li>HikariCP 커넥션 풀
+<ul>
+<li>DB 작업이 필요한 스레드는 풀에서 커넥션을 빌린다. 기본 최대 10개(<code>maximumPoolSize</code>)이고, 다 빌려가고 없으면 <code>connectionTimeout</code>(기본 30초)까지 기다리다가 위의 에러를 던진다.</li>
+</ul>
+</li>
+</ul>
+<p>이 두 값의 관계를 볼 때 리틀의 법칙이 유용하다. 동시에 처리 중인 요청 수 = 초당 요청 수 × 요청 하나의 처리 시간이다. 커넥션을 50ms씩 쓰는 요청이라면, 커넥션 10개로 낼 수 있는 최대 처리량은 10 / 0.05 = 초당 200건이다. 이걸 넘는 요청은 어디선가 기다려야 한다. 스레드 풀이 200이어도 DB가 필요한 요청은 결국 10개의 커넥션 앞에 줄을 선다.</p>
+<hr/>
+<h1>실험 환경</h1>
+<p>MySQL 8.4 하나와 Java 21, Spring Boot 3.5 애플리케이션, 부하를 줄 k6를 띄운다. MySQL에는 CPU를 2코어로 제한했다. DB가 낼 수 있는 처리량의 상한을 분명하게 만들기 위해서다. 애플리케이션은 아래 설정을 기본으로 두고, 실험마다 옵션만 바꿔서 다시 띄운다.</p>
+<pre><code class="language-yaml">spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000     # 실험에서는 빨리 실패하게 3초로 줄였다
+
+server:
+  tomcat:
+    mbeanregistry:
+      enabled: true                # tomcat.threads.* 지표를 보기 위해 필요하다
+</code></pre>
+<p>엔드포인트는 실험마다 하나씩이다. DB 작업은 실제 테이블 없이 MySQL 함수로 흉내낸다.</p>
+<table><thead><tr><th>엔드포인트</th><th>하는 일</th></tr></thead><tbody><tr><td><code>/db?ms=50</code></td><td><code>SELECT SLEEP(?)</code>. DB에서 시간이 걸리지만 CPU는 거의 쓰지 않고, 커넥션을 ms 동안 쥔다</td></tr><tr><td><code>/cpu?n=50000</code></td><td><code>SELECT BENCHMARK(?, SHA2(&#x27;lab&#x27;, 256))</code>. 같은 식을 n번 반복해서 DB의 CPU를 쓴다</td></tr><tr><td><code>/external-in-tx?ms=200</code></td><td>트랜잭션 안에서 외부 호출(ms)을 기다린다</td></tr><tr><td><code>/external-outside-tx?ms=200</code></td><td>DB 작업만 트랜잭션으로 하고, 외부 호출은 트랜잭션 밖에서 기다린다</td></tr><tr><td><code>/nested</code></td><td>트랜잭션 안에서 <code>REQUIRES_NEW</code> 트랜잭션을 연다</td></tr></tbody></table>
+<pre><code class="language-java">@Transactional
+public void externalInsideTransaction(int ms) {
+    jdbc.queryForObject(&quot;SELECT 1&quot;, Integer.class);
+    pretendExternalCall(ms);          // Thread.sleep(ms). 이 동안 커넥션을 계속 쥐고 있다
+}
+
+@Transactional
+public void outer() {
+    jdbc.queryForObject(&quot;SELECT 1&quot;, Integer.class);   // 커넥션 1개를 쥔 채로
+    inner.requiresNew();                               // 커넥션 1개를 더 빌린다
+}
+
+// InnerService
+@Transactional(propagation = Propagation.REQUIRES_NEW)
+public void requiresNew() {
+    jdbc.queryForObject(&quot;SELECT 1&quot;, Integer.class);
+}
+</code></pre>
+<p>부하는 두 가지로 준다. <code>rate.js</code>는 요청을 초당 <code>RATE</code>건씩 정해진 속도로 보내는 open model(<code>constant-arrival-rate</code>)이고, <code>vus.js</code>는 <code>VUS</code>명이 응답을 받자마자 다음 요청을 보내는 closed model이다. 서비스로 들어오는 트래픽은 앞의 것에 가깝다. 응답이 느려진다고 사용자가 덜 들어오지는 않는다.</p>
+<p>측정하는 동안 actuator로 <code>tomcat.threads.busy</code>, <code>hikaricp.connections.active</code>, <code>hikaricp.connections.pending</code>을 1초마다 찍어서 풀이 어떻게 차는지 같이 본다. 커넥션 타임아웃 건수는 애플리케이션 로그의 <code>Connection is not available</code> 줄 수로 센다.</p>
+<hr/>
+<h1>커넥션 풀의 처리량 한계</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li><code>/db?ms=50</code>은 커넥션을 50ms씩 쓴다. 커넥션 10개로는 초당 200건이 한계다. 초당 150건에서는 여유가 있고, 200건 근처에서 대기가 생기기 시작하고, 300건이면 대기가 계속 쌓여서 3초(<code>connectionTimeout</code>)를 넘긴 요청이 실패한다. 스레드는 200개 모두 커넥션을 기다리느라 바쁘다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>풀 10개 그대로 초당 150, 200, 300건을 60초씩 보낸다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">for r in 150 200 300; do
+  k6 run -e RATE=$r -e DURATION=60s -e TARGET=/db?ms=50 rate.js
+done
+</code></pre>
+<table><thead><tr><th>초당 요청</th><th>예상 p95</th><th>예상 실패율</th><th>관찰 (p95 / 실패율 / 실제 처리량)</th></tr></thead><tbody><tr><td>150</td><td>50ms 남짓</td><td>0%</td><td></td></tr><tr><td>200</td><td>대기가 생겨 늘어남</td><td>0%에 가까움</td><td></td></tr><tr><td>300</td><td>3초 근처</td><td>수십 %</td><td></td></tr></tbody></table>
+<table><thead><tr><th>지표 (300 rps)</th><th>예상</th><th>관찰</th></tr></thead><tbody><tr><td><code>tomcat.threads.busy</code></td><td>200 (최대)</td><td></td></tr><tr><td><code>hikaricp.connections.active</code></td><td>10 (최대)</td><td></td></tr><tr><td><code>hikaricp.connections.pending</code></td><td>190 근처</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>실패한 요청의 응답 시간이 3초에 몰려 있다. DB가 느린 게 아니라 커넥션을 기다리다 포기한 시간이다. 이 상황에서 DB 쪽 지표를 보면 오히려 한가하다. <code>SLEEP</code> 쿼리 10개가 돌 뿐이다. 이때 풀을 키우면 실제로 처리량이 늘어난다. DB가 아니라 풀이 병목이기 때문이다.</li>
+</ul>
+</li>
+</ul>
+<h1>DB가 병목일 때 풀을 키우면</h1>
+<p>이번엔 DB의 CPU를 쓰는 쿼리다. 먼저 <code>/cpu</code>의 단건 응답 시간이 50ms 정도가 되도록 <code>n</code>을 맞춘다. 노드의 CPU에 따라 다르다.</p>
+<pre><code class="language-bash">k6 run -e VUS=1 -e DURATION=10s -e TARGET=&quot;/cpu?n=50000&quot; vus.js    # p50을 보고 n을 조정한다
+</code></pre>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>MySQL은 CPU 2코어로 제한돼 있다. 쿼리 하나가 CPU를 50ms 쓴다면, DB가 낼 수 있는 처리량은 풀 크기와 상관없이 초당 40건 정도다. 풀을 2에서 64로 키워도 처리량은 늘지 않는다. 풀이 크면 대기하는 자리가 풀 앞에서 DB 안으로 옮겨갈 뿐이다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>64명이 쉬지 않고 요청하게 한다(closed model). 풀 크기만 2, 4, 8, 16, 64로 바꿔가며 같은 부하를 주고, 끝날 때마다 커넥션 지표를 읽는다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java -jar app.jar --spring.datasource.hikari.maximum-pool-size=$p \
+                  --spring.datasource.hikari.connection-timeout=30000
+k6 run -e VUS=64 -e DURATION=60s -e TARGET=&quot;/cpu?n=50000&quot; vus.js
+curl -s localhost:8080/actuator/metrics/hikaricp.connections.acquire
+curl -s localhost:8080/actuator/metrics/hikaricp.connections.usage
+</code></pre>
+<p>이 실험은 대기 시간을 보려는 거라 <code>connectionTimeout</code>을 30초로 되돌렸다. <code>hikaricp.connections.acquire</code>는 커넥션을 빌리기까지 기다린 시간이고, <code>hikaricp.connections.usage</code>는 빌린 커넥션을 쓴 시간, 즉 쿼리가 DB 안에서 걸린 시간이다. 각 지표의 <code>TOTAL_TIME / COUNT</code>가 평균이다.</p>
+<table><thead><tr><th>풀 크기</th><th>예상 처리량</th><th>예상 커넥션 사용 시간(DB 안)</th><th>예상 커넥션 대기 시간</th><th>관찰 (처리량 / p95 / usage 평균 / acquire 평균)</th></tr></thead><tbody><tr><td>2</td><td>40 rps 근처</td><td>50ms 근처</td><td>길다</td><td></td></tr><tr><td>4</td><td>40 rps 근처</td><td>100ms 근처</td><td>길다</td><td></td></tr><tr><td>8</td><td>40 rps 근처</td><td>늘어남</td><td>줄어듦</td><td></td></tr><tr><td>16</td><td>40 rps 근처</td><td>늘어남</td><td>줄어듦</td><td></td></tr><tr><td>64</td><td>40 rps 근처 또는 조금 떨어짐</td><td>1.5초 근처</td><td>0에 가까움</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>처리량은 풀 크기와 상관없이 DB의 CPU가 정한다. 64명의 요청은 어딘가에서 기다려야 하는데, 풀이 작으면 애플리케이션의 풀 앞에서 기다리고, 풀이 크면 DB 안에서 CPU를 나눠 쓰며 기다린다. 사용자에게는 비슷해 보여도, 풀이 크면 DB 안에 동시에 도는 쿼리가 많아진다. 그 DB를 다른 서비스도 쓴다면 그 서비스의 쿼리까지 같이 느려지고, 락을 잡는 쿼리라면 락 대기 시간도 같이 늘어난다. 그래서 DB가 병목일 때 풀을 키우는 건 문제를 DB로 옮기는 일이다.</li>
+</ul>
+</li>
+</ul>
+<p>HikariCP 문서의 풀 크기 글은 PostgreSQL 쪽에서 나온 출발점으로 <code>코어 수 × 2 + 디스크 수</code> 정도를 소개한다. 이 실험처럼 CPU를 쓰는 쿼리라면 DB 코어 수 근처에서 처리량이 이미 다 나온다. 실제 서비스의 쿼리는 디스크나 락을 기다리는 시간이 섞여 있어서 그보다 조금 크게 잡는다. 결국 정답은 이 실험처럼 풀 크기를 바꿔가며 처리량이 더 늘지 않는 지점을 찾는 거다.</p>
+<h1>트랜잭션 안에서 외부 API를 기다리면</h1>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li><code>/external-in-tx?ms=200</code>은 DB 작업은 순식간이지만, 트랜잭션 안에서 200ms 동안 외부 호출을 기다리느라 커넥션을 200ms 쥐고 있다. 커넥션 10개로 초당 50건이 한계라, 초당 100건이면 실패가 난다. 외부 호출을 트랜잭션 밖으로 뺀 <code>/external-outside-tx?ms=200</code>은 커넥션을 1ms 정도만 쓰니 같은 부하를 여유 있게 처리한다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>같은 초당 100건을 두 엔드포인트에 차례로 보낸다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">k6 run -e RATE=100 -e DURATION=60s -e TARGET=/external-in-tx?ms=200 rate.js
+k6 run -e RATE=100 -e DURATION=60s -e TARGET=/external-outside-tx?ms=200 rate.js
+</code></pre>
+<table><thead><tr><th>엔드포인트</th><th>예상 p95</th><th>예상 실패율</th><th>관찰</th></tr></thead><tbody><tr><td><code>/external-in-tx</code></td><td>3초 근처</td><td>높음</td><td></td></tr><tr><td><code>/external-outside-tx</code></td><td>200ms 남짓</td><td>0%</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>같은 일을 하는 코드인데, 트랜잭션의 경계가 어디냐에 따라 필요한 커넥션 수가 수백 배 차이 난다. 운영에서 커넥션이 모자랄 때 풀을 키우기 전에 먼저 볼 것이 이거다. <code>hikaricp.connections.usage</code>의 평균이 쿼리 시간보다 훨씬 길다면, 커넥션을 쥔 채로 DB와 상관없는 일을 하는 코드가 있다는 뜻이다. 외부 호출, 파일 처리, 메시지 발행 같은 작업은 트랜잭션 밖으로 빼고, 트랜잭션이 끝난 뒤에 해야 하는 일이라면 커밋 이후에 실행되는 이벤트로 옮긴다.</li>
+</ul>
+</li>
+</ul>
+<h1>풀 안에서 생기는 데드락</h1>
+<p><code>/nested</code>는 트랜잭션 하나가 커넥션을 쥔 채로 <code>REQUIRES_NEW</code> 트랜잭션을 열어서, 요청 하나가 커넥션 두 개를 동시에 써야 한다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>동시 요청이 풀 크기 이상이면, 바깥 트랜잭션들이 커넥션을 다 가져간 상태에서 안쪽 트랜잭션들이 커넥션을 기다린다. 커넥션을 내줄 수 있는 건 바깥 트랜잭션뿐인데 그들은 안쪽이 끝나기를 기다리고 있으니, 아무도 진행하지 못하고 3초 뒤 일제히 실패한다. HikariCP 문서의 공식대로 <code>풀 크기 = 동시 스레드 수 × (요청당 필요한 커넥션 수 - 1) + 1</code>이면, 동시 요청 20개에 필요한 풀은 20 × (2 - 1) + 1 = 21개다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li>동시 사용자 20명으로, 풀 10개와 21개일 때를 비교한다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java -jar app.jar --spring.datasource.hikari.maximum-pool-size=10   # 다음은 21
+k6 run -e VUS=20 -e DURATION=30s -e TARGET=/nested vus.js
+</code></pre>
+<table><thead><tr><th>풀 크기</th><th>예상</th><th>관찰 (실패율 / 처리량 / 타임아웃 건수)</th></tr></thead><tbody><tr><td>10</td><td>실패가 주기적으로 몰려서 남, 처리량이 크게 떨어짐</td><td></td></tr><tr><td>21</td><td>실패 없음</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>풀을 21로 맞추면 데드락은 사라지지만, 이 공식은 동시 요청 수가 고정돼 있을 때만 성립한다. Tomcat 스레드가 200개라면 최악의 경우 201개가 필요하다. 그래서 풀 크기로 해결하기보다 요청 하나가 커넥션을 동시에 두 개 쓰지 않게 코드를 바꾸는 게 맞다. <code>REQUIRES_NEW</code>가 꼭 필요하다면 바깥 트랜잭션이 끝난 뒤에 실행하거나, 별도의 작은 풀을 따로 둬서 서로의 커넥션을 기다리지 않게 한다.</li>
+</ul>
+</li>
+</ul>
+<h1>가상 스레드를 켜면</h1>
+<p>Spring Boot 3.2부터 Java 21 이상에서 <code>spring.threads.virtual.enabled=true</code>를 주면, Tomcat이 요청마다 가상 스레드를 쓴다. 이 속성은 Tomcat뿐 아니라 <code>@Async</code>, <code>@Scheduled</code> 같은 스프링의 다른 실행기에도 가상 스레드를 쓰게 한다. Spring Boot 3.0, 3.1에서 Java 21을 쓴다면 이 속성이 없으니, Tomcat의 실행기만 직접 바꾼다(<code>TomcatProtocolHandlerCustomizer</code> 빈에서 <code>handler.setExecutor(Executors.newVirtualThreadPerTaskExecutor())</code>). 가상 스레드는 블로킹되면 OS 스레드를 내려놓기 때문에 수만 개를 만들어도 부담이 적다. 200개라는 스레드 풀의 한계가 사실상 사라진다.</p>
+<ul>
+<li>
+<p>가설</p>
+<ul>
+<li>DB를 쓰지 않고 200ms를 기다리는 요청(<code>/external-outside-tx</code>)은 플랫폼 스레드 200개로 초당 1,000건이 한계라, 초당 1,500건이면 대기가 쌓인다. 가상 스레드를 켜면 여유 있게 처리한다. 반면 DB가 병목인 <code>/db?ms=50</code>은 가상 스레드를 켜도 커넥션 10개의 한계(초당 200건)가 그대로라, 초당 300건에서 똑같이 실패한다. 오히려 모든 요청이 풀 앞에 몰려서 대기 수가 훨씬 커진다.</li>
+</ul>
+</li>
+<li>
+<p>절차</p>
+<ul>
+<li><code>spring.threads.virtual.enabled</code>를 <code>false</code>, <code>true</code>로 바꿔가며 두 부하를 같은 순서로 준다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-bash">java -jar app.jar --spring.threads.virtual.enabled=$vt
+k6 run -e RATE=1500 -e DURATION=60s -e TARGET=/external-outside-tx?ms=200 rate.js
+k6 run -e RATE=300 -e DURATION=60s -e TARGET=/db?ms=50 rate.js
+</code></pre>
+<table><thead><tr><th>엔드포인트</th><th>플랫폼 스레드 (예상)</th><th>가상 스레드 (예상)</th><th>관찰</th></tr></thead><tbody><tr><td><code>/external-outside-tx</code> 1,500 rps</td><td>p95 증가, 처리량 1,000 근처에서 막힘</td><td>p95 200ms 남짓</td><td></td></tr><tr><td><code>/db</code> 300 rps</td><td>실패 수십 %</td><td>실패 수십 %, pending이 훨씬 큼</td><td></td></tr></tbody></table>
+<ul>
+<li>관찰 포인트
+<ul>
+<li>가상 스레드는 스레드가 모자란 문제를 풀지, DB가 모자란 문제를 풀지 않는다. 그리고 스레드 풀이 사라지면, 그동안 스레드 풀이 해주던 동시성 제한도 같이 사라진다. 플랫폼 스레드 200개일 때는 DB를 기다리는 요청이 많아야 200개였는데, 가상 스레드에서는 들어온 만큼 전부 커넥션을 기다린다. 그래서 가상 스레드를 켤 때는 DB처럼 한정된 자원 앞에 동시 실행 수를 직접 제한하는 장치가 필요하다.</li>
+</ul>
+</li>
+</ul>
+<pre><code class="language-java">@Component
+public class DbBulkhead {
+
+    private final Semaphore permits = new Semaphore(20);   // 풀 크기의 2배 정도
+
+    public &lt;T&gt; T call(Supplier&lt;T&gt; work) {
+        try {
+            if (!permits.tryAcquire(200, TimeUnit.MILLISECONDS)) {
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, &quot;busy&quot;);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+        try {
+            return work.get();
+        } finally {
+            permits.release();
+        }
+    }
+}
+</code></pre>
+<p>3초 동안 커넥션을 기다리다 실패하는 대신 200ms 안에 503을 돌려주면, 클라이언트는 빨리 재시도하거나 다른 인스턴스로 갈 수 있고, 서버는 대기 중인 요청을 수천 개씩 쌓아두지 않는다. Resilience4j의 Bulkhead가 같은 일을 하는 도구다.</p>
+<p>가상 스레드에는 주의할 점이 하나 더 있다. Java 21에서는 <code>synchronized</code> 블록 안에서 블로킹하면 가상 스레드가 OS 스레드에 고정(pinning)되어 가상 스레드의 이점이 사라진다. 이 문제는 Java 24(JEP 491)에서 해결됐다. Java 21에서 가상 스레드를 쓴다면 <code>-Djdk.tracePinnedThreads=full</code>로 고정이 일어나는 곳을 먼저 확인해본다.</p>
+<hr/>
+<h1>쿠버네티스에서 풀 크기를 정할 때</h1>
+<p>풀 크기는 파드 하나의 값이지만, DB가 보는 건 모든 파드의 합이다.</p>
+<pre><code class="language-text">DB 커넥션 수 = 파드 수 × 파드당 풀 크기 (+ 배포 중에 잠깐 같이 떠 있는 새 파드들)
+</code></pre>
+<p>MySQL의 <code>max_connections</code> 기본값은 151이다. 풀 10개짜리 파드가 HPA로 3개에서 20개로 늘면 커넥션이 200개가 되어, 새로 뜬 파드들이 <code>Too many connections</code>로 시작하지 못한다. 롤링 배포 중에는 옛 파드와 새 파드가 같이 떠 있어서 더 많아진다. 그래서 풀 크기는 이렇게 정한다.</p>
+<ol>
+<li>DB가 낼 수 있는 처리량과 감당할 수 있는 동시 커넥션 수를 먼저 정한다 (풀 키우기 실험)</li>
+<li>그걸 최대 파드 수(HPA의 <code>maxReplicas</code> + 배포 중 추가 파드)로 나눠서 파드당 풀 크기의 상한을 정한다.</li>
+<li>파드당 필요한 처리량 / 커넥션 사용 시간으로 하한을 계산한다 (풀 처리량 실험)</li>
+<li>상한이 하한보다 작으면 풀이 아니라 쿼리, 트랜잭션 경계, 캐시, DB 확장을 봐야 한다.</li>
+</ol>
+<h2>HikariCP 설정 몇 가지</h2>
+<table><thead><tr><th>설정</th><th>기본값</th><th>권장</th></tr></thead><tbody><tr><td><code>maximumPoolSize</code></td><td>10</td><td>위의 계산으로 정한다</td></tr><tr><td><code>minimumIdle</code></td><td><code>maximumPoolSize</code>와 같음</td><td>그대로 둔다. HikariCP도 고정 크기 풀을 권한다</td></tr><tr><td><code>connectionTimeout</code></td><td>30초</td><td>요청 타임아웃보다 짧게. 보통 1~3초</td></tr><tr><td><code>maxLifetime</code></td><td>30분</td><td>DB나 중간 네트워크 장비의 연결 시간 제한보다 몇 초 이상 짧게</td></tr></tbody></table>
+<p><code>connectionTimeout</code>을 짧게 두면 풀이 모자랄 때 빨리 실패해서, 요청이 쌓여 전체가 느려지는 걸 막는다. 30초 기본값 그대로면, 풀 처리량 실험의 상황에서 스레드 200개가 30초씩 묶여 있게 된다.</p>
+<h2>Tomcat 스레드 풀</h2>
+<p>스레드 풀은 DB를 쓰지 않는 요청까지 포함한 전체 동시 처리량을 정한다. 리틀의 법칙으로 초당 요청 수 × 평균 응답 시간 정도가 동시에 필요하고, 순간적인 몰림을 생각해서 여유를 둔다. DB가 필요한 요청만 있다면, 스레드를 커넥션보다 훨씬 많이 둬도 커넥션 앞에서 기다릴 뿐이다. 반대로 외부 API처럼 오래 기다리는 요청이 많은 서비스라면 스레드가 먼저 모자라고, 이때가 가상 스레드가 가장 효과를 보는 경우다.</p>
+<hr/>
+<h1>정리</h1>
+<table><thead><tr><th>상황</th><th>증상</th><th>대응</th></tr></thead><tbody><tr><td>풀이 병목</td><td><code>pending</code> 증가, DB는 한가함</td><td>풀 크기를 늘린다 (DB 여유 안에서)</td></tr><tr><td>DB가 병목</td><td>풀을 늘려도 처리량이 그대로, DB 안의 쿼리 시간 증가</td><td>풀을 키우지 않는다. 쿼리, 인덱스, 캐시, DB 확장</td></tr><tr><td>커넥션을 오래 쥠</td><td><code>usage</code>가 쿼리 시간보다 훨씬 김</td><td>외부 호출을 트랜잭션 밖으로</td></tr><tr><td>풀 안의 데드락</td><td>부하가 오면 주기적으로 일제히 타임아웃</td><td>요청 하나가 커넥션 두 개를 쓰지 않게</td></tr><tr><td>가상 스레드</td><td>스레드 한계는 사라지고 풀 앞의 대기가 커짐</td><td>한정 자원 앞에 Bulkhead</td></tr></tbody></table>
+<ul>
+<li>DB가 필요한 요청의 처리량은 커넥션 수 / 커넥션 사용 시간을 넘을 수 없다.</li>
+<li>풀을 키워서 처리량이 늘어나는 건 풀이 병목일 때뿐이다. DB가 병목이면 대기 위치만 DB 안으로 옮겨간다.</li>
+<li>커넥션이 모자라면 풀을 키우기 전에 트랜잭션 안에서 DB와 상관없는 일을 하는지부터 본다.</li>
+<li>요청 하나가 커넥션을 두 개 이상 동시에 쓰면 풀 안에서 데드락이 날 수 있다.</li>
+<li>가상 스레드는 스레드 부족을 풀지만 DB 부족은 풀지 않는다. 동시 실행 수를 직접 제한한다.</li>
+<li>풀 크기는 파드 하나가 아니라 최대 파드 수를 곱한 값으로 DB의 한계와 비교한다.</li>
+<li><code>connectionTimeout</code>은 요청 타임아웃보다 짧게 두고 빨리 실패하게 한다.</li>
+</ul>
+<p>풀 키우기 실험에서 풀을 64로 키웠더니 처리량은 그대로인데 쿼리 하나가 DB 안에서 걸리는 시간만 서른 배 넘게 늘어나는 걸 보고, 풀 크기는 처리량을 늘리는 값이 아니라 어디서 기다리게 할지를 정하는 값이라는 생각이 들었다. 애플리케이션 쪽에서 기다리게 하면 DB는 자기가 낼 수 있는 속도로 일하고, 기다리는 요청은 빨리 실패시킬 수도 있다. DB 안에서 기다리게 하면 모두가 같이 느려진다.</p>
+<hr/>
+<h1>참고</h1>
+<ul>
+<li><a href="https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing">HikariCP, About Pool Sizing</a></li>
+<li><a href="https://github.com/brettwooldridge/HikariCP#gear-configuration-knobs-baby">HikariCP, Configuration</a></li>
+<li><a href="https://docs.spring.io/spring-boot/how-to/webserver.html">Spring Boot Reference, Embedded Web Servers</a></li>
+<li><a href="https://docs.spring.io/spring-boot/reference/features/spring-application.html#features.spring-application.virtual-threads">Spring Boot Reference, Virtual Threads</a></li>
+<li><a href="https://openjdk.org/jeps/444">JEP 444, Virtual Threads</a></li>
+<li><a href="https://openjdk.org/jeps/491">JEP 491, Synchronize Virtual Threads without Pinning</a></li>
+<li><a href="https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/">k6, Open and closed models</a></li>
+<li><a href="https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_max_connections">MySQL 8.4 Reference Manual, max_connections</a></li>
+</ul></article></div></div>
+  </body>
+</html>
